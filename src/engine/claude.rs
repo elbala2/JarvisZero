@@ -1,0 +1,102 @@
+//! Claude Code (`claude -p … --output-format stream-json`). Los permisos van por un hook
+//! `PreToolUse` puesto con `--settings` solo para esa ejecución (no toca archivos del espacio de
+//! trabajo) que llama a `jarvis-zero hook`.
+
+use super::{Out, Turn, apply_keys, run_json_lines};
+use crate::gate::HookServer;
+use serde_json::{Value, json};
+use std::process::Command;
+
+pub fn args(turn: &Turn, hook_command: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", turn.prompt, "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
+    if turn.resume.is_none() {
+        let system = [turn.system.trim(), &super::permissions_note(turn.workspace)].join("\n\n");
+        args.extend(["--append-system-prompt".into(), system.trim().to_string()]);
+    }
+    if !turn.candidate.model.is_empty() {
+        args.extend(["--model".into(), turn.candidate.model.clone()]);
+    }
+    if !turn.tools {
+        // El resumen no necesita herramientas, y lo que resume no debe poder usarlas.
+        args.extend(["--tools".into(), String::new(), "--strict-mcp-config".into()]);
+    }
+    let settings = json!({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+        {"type": "command", "command": hook_command, "timeout": 70}]}]}});
+    args.extend(["--settings".into(), settings.to_string()]);
+    if let Some(id) = turn.resume {
+        args.extend(["--resume".into(), id.into()]);
+    }
+    args
+}
+
+pub fn run(turn: &Turn) -> std::io::Result<()> {
+    let server = HookServer::start(turn.gate.clone())?;
+    let hook = format!("{} hook --format claude --gate {}", shell_quote(&std::env::current_exe()?.to_string_lossy()), shell_quote(&server.path.to_string_lossy()));
+    let mut command = Command::new(crate::config::which("claude"));
+    // Para que otros filtros que haya en la carpeta (el `jarvis-confirm` de Jarvis) sepan que
+    // JarvisZero ya decide y no pregunten dos veces.
+    command.env("JARVIS_ZERO_GATE", &server.path);
+    command.args(args(turn, &hook));
+    apply_keys(&mut command, turn.candidate)?;
+    run_json_lines(command, turn, |ev| {
+        for out in parse(ev) {
+            turn.sink.emit(out);
+        }
+    })
+}
+
+/// Un evento de `stream-json`.
+pub fn parse(ev: &Value) -> Vec<Out> {
+    let mut out: Vec<Out> = ev["session_id"].as_str().map(|id| Out::Session(id.into())).into_iter().collect();
+    match ev["type"].as_str() {
+        Some("assistant") if ev["error"] == "rate_limit" => {
+            let t = ev.pointer("/message/content/0/text").and_then(Value::as_str).unwrap_or("");
+            out.push(Out::Error(format!("rate_limit: {t}")));
+        }
+        Some("assistant") => {
+            for block in ev.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                            out.push(Out::Text(t.into()));
+                        }
+                    }
+                    Some("tool_use") => out.push(Out::Tool {
+                        name: block["name"].as_str().unwrap_or("").into(),
+                        input: block.get("input").cloned().unwrap_or(json!({})),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        Some("result") if ev["is_error"] == true => {
+            let why = ev["result"].as_str().or(ev["subtype"].as_str()).unwrap_or("error");
+            out.push(Out::Error(why.into()));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lee_texto_herramientas_y_limites() {
+        let ev = json!({"type": "assistant", "session_id": "s1", "message": {"content": [
+            {"type": "text", "text": "Hola"}, {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}});
+        assert_eq!(parse(&ev), [Out::Session("s1".into()), Out::Text("Hola".into()), Out::Tool { name: "Bash".into(), input: json!({"command": "ls"}) }]);
+        let limit = json!({"type": "assistant", "error": "rate_limit", "message": {"content": [{"type": "text", "text": "You've hit your limit"}]}});
+        assert!(crate::fallback::is_limit(match &parse(&limit)[0] { Out::Error(e) => e, _ => "" }));
+    }
+
+    #[test]
+    fn comillas_seguras() {
+        assert_eq!(shell_quote("/a b/c'd"), r"'/a b/c'\''d'");
+    }
+}
