@@ -178,7 +178,8 @@ pub fn clear_secret(name: &str) {
 pub fn check(c: &Connector) -> Value {
     match http::Client::open(c) {
         Ok(mut client) => match client.list_tools() {
-            Ok(tools) => json!({"estado": "conectado", "herramientas": tools.len()}),
+            Ok(tools) => json!({"estado": "conectado", "herramientas": tools.len(),
+                "nombres": tools.iter().filter_map(|t| t["name"].as_str()).take(40).collect::<Vec<_>>()}),
             Err(http::Error::Unauthorized) => json!({"estado": "autorizar"}),
             Err(e) => json!({"estado": "error", "error": e.to_string()}),
         },
@@ -192,8 +193,10 @@ fn row(c: &Connector, live: bool) -> Value {
     if live {
         let state = check(c);
         v["estado"] = state["estado"].clone();
-        if let Some(e) = state.get("error") {
-            v["error"] = e.clone();
+        for k in ["error", "herramientas", "nombres"] {
+            if let Some(e) = state.get(k) {
+                v[k] = e.clone();
+            }
         }
     }
     v
@@ -205,6 +208,8 @@ const HELP: &str = "Uso: jarvis-zero connectors <orden> [--json]
   list [--check]                  Los conectores (con --check, se prueba cada uno)
   add <nombre> <url> [--title T]  Añade uno y, si lo pide, abre el navegador para autorizarlo
   login <nombre>                  Vuelve a autorizarlo en el navegador
+  authorize <nombre> --redirect U Empieza a autorizarlo con vuelta a U (da la dirección y lo pendiente)
+  complete <nombre>               Termina la autorización: lee el JSON pendiente y el código por la entrada
   logout <nombre>                 Borra su autorización del llavero
   remove <nombre>                 Lo quita (y su autorización)
   search <texto>                  Busca en el registro oficial de MCP";
@@ -224,7 +229,7 @@ pub fn command(args: &[String]) -> i32 {
         for a in args {
             if skip {
                 skip = false;
-            } else if a == "--title" {
+            } else if a == "--title" || a == "--redirect" {
                 skip = true;
             } else if !a.starts_with("--") {
                 out.push(a);
@@ -244,7 +249,32 @@ pub fn command(args: &[String]) -> i32 {
             });
             Ok(json!({"connectors": rows}))
         }
-        "add" => add(arg(1), arg(2), flag("--title").as_deref().unwrap_or("")),
+        "add" => add(
+            arg(1),
+            arg(2),
+            flag("--title").as_deref().unwrap_or(""),
+            !args.iter().any(|a| a == "--no-login"),
+        ),
+        "authorize" => {
+            let redirect = flag("--redirect").unwrap_or_default();
+            if !(redirect.starts_with("https://") || redirect.starts_with("http://127.0.0.1")
+                || redirect.starts_with("http://localhost"))
+            {
+                Err("la dirección de vuelta debe ser https://".into())
+            } else {
+                find(arg(1)).and_then(|c| oauth::begin(&c, &redirect))
+                    .map(|(url, pending)| json!({"url": url, "pending": pending}))
+            }
+        }
+        "complete" => {
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            let v: Value = serde_json::from_str(&input).unwrap_or_default();
+            find(arg(1)).and_then(|c| {
+                oauth::finish(&c, &v["pending"], v["code"].as_str().unwrap_or_default())
+                    .map(|_| json!({}))
+            })
+        }
         "login" => find(arg(1)).and_then(|c| oauth::login(&c).map(|_| json!({}))),
         "logout" => find(arg(1)).map(|c| {
             clear_secret(&c.name);
@@ -313,7 +343,7 @@ fn find(name: &str) -> Result<Connector, String> {
         .ok_or_else(|| format!("no hay ningún conector «{name}»"))
 }
 
-fn add(name: &str, url: &str, title: &str) -> Result<Value, String> {
+fn add(name: &str, url: &str, title: &str, login: bool) -> Result<Value, String> {
     if !valid_name(name) {
         return Err("nombre no válido: minúsculas, números, «-» o «_» (sin «__»), hasta 40".into());
     }
@@ -337,7 +367,8 @@ fn add(name: &str, url: &str, title: &str) -> Result<Value, String> {
     save(&list).map_err(|e| e.to_string())?;
     // Si pide autorización, se abre el navegador ya. Si falla, queda añadido y se puede reintentar.
     match check(&c)["estado"].as_str() {
-        Some("autorizar") => oauth::login(&c).map(|_| json!({"autorizado": true})),
+        Some("autorizar") if login => oauth::login(&c).map(|_| json!({"autorizado": true})),
+        Some("autorizar") => Ok(json!({"autorizado": false, "estado": "autorizar"})),
         Some("conectado") => Ok(json!({"autorizado": false})),
         _ => Ok(json!({"aviso": "añadido, pero ahora no responde"})),
     }

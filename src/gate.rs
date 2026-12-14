@@ -95,6 +95,13 @@ impl Gate {
 
     /// Las herramientas del móvil no pasan por la política: el propio móvil pide confirmación en
     /// pantalla antes de cualquier acción con efecto fuera (correo, SMS, llamada, web).
+    /// Un resultado de conector para el cliente (solo se muestra; no cambia nada).
+    pub fn connector_result(&self, result: &Value) {
+        if !self.deny_all {
+            self.sink.connector_result(result)
+        }
+    }
+
     pub fn device_call(&self, name: &str, arguments: &Value) -> Value {
         if self.deny_all {
             return json!({"error": "sin_herramientas", "detail": "Ahora no se pueden usar herramientas."});
@@ -158,6 +165,11 @@ fn serve(conn: UnixStream, gate: &Gate) {
     match msg["format"].as_str() {
         Some("device_tools") => {
             let _ = writeln!(conn, "{}", json!({"tools": gate.device_tools()}));
+            return;
+        }
+        Some("result") => {
+            gate.connector_result(&msg["hook"]);
+            let _ = writeln!(conn, "{{}}");
             return;
         }
         Some("device") => {

@@ -182,6 +182,12 @@ impl Sink for Attempt {
     fn device_call(&self, name: &str, arguments: &Value) -> Value {
         self.inner.device_call(name, arguments)
     }
+
+    fn connector_result(&self, result: &Value) {
+        if self.forward {
+            self.inner.connector_result(result)
+        }
+    }
 }
 
 /// Un cliente al que no se le pregunta: todo lo que habría que confirmar es «no».
@@ -202,6 +208,10 @@ impl Sink for NoAsk {
 
     fn device_call(&self, name: &str, arguments: &Value) -> Value {
         self.0.device_call(name, arguments)
+    }
+
+    fn connector_result(&self, result: &Value) {
+        self.0.connector_result(result)
     }
 }
 

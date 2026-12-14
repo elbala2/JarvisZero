@@ -70,7 +70,7 @@ fn dec(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
+pub fn query_param(query: &str, key: &str) -> Option<String> {
     query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -241,15 +241,13 @@ fn merge(previous: &Value, token: &Value) -> Value {
     s
 }
 
-/// Abre el navegador para autorizar y espera la vuelta (como mucho cinco minutos).
-pub fn login(c: &Connector) -> Result<(), String> {
+/// Primera mitad de la autorización: descubre el servicio, registra el cliente con `redirect` y
+/// devuelve la dirección que hay que abrir en un navegador y lo que hace falta para terminar
+/// ([`finish`]). Así la vuelta puede llegar a otro sitio (p. ej. a JarvisAgents, desde el móvil).
+pub fn begin(c: &Connector, redirect: &str) -> Result<(String, Value), String> {
     let agent = http::agent();
     let (resource, metadata) = discover(&agent, c)?;
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("no se pudo abrir el puerto local: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}/callback");
-    let client = register(&agent, &metadata, &redirect)?;
+    let client = register(&agent, &metadata, redirect)?;
     let client_id = client["client_id"].as_str().unwrap_or_default().to_string();
     let verifier = random(48);
     let state = random(24);
@@ -263,22 +261,12 @@ pub fn login(c: &Connector) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
+    let authorize = metadata["authorization_endpoint"].as_str().unwrap_or_default();
     let mut url = format!(
-        "{}{}response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}&resource={}",
-        metadata["authorization_endpoint"]
-            .as_str()
-            .unwrap_or_default(),
-        if metadata["authorization_endpoint"]
-            .as_str()
-            .unwrap_or_default()
-            .contains('?')
-        {
-            "&"
-        } else {
-            "?"
-        },
+        "{authorize}{}response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}&resource={}",
+        if authorize.contains('?') { "&" } else { "?" },
         enc(&client_id),
-        enc(&redirect),
+        enc(redirect),
         pkce_challenge(&verifier),
         enc(&state),
         enc(&resource_id),
@@ -286,6 +274,55 @@ pub fn login(c: &Connector) -> Result<(), String> {
     if let Some(s) = scopes.filter(|s| !s.is_empty()) {
         url.push_str(&format!("&scope={}", enc(&s)));
     }
+    let pending = json!({
+        "connector": c.name, "state": state, "verifier": verifier, "redirect": redirect,
+        "client_id": client_id, "client_secret": client["client_secret"].as_str(),
+        "token_endpoint": metadata["token_endpoint"].as_str().unwrap_or_default(),
+        "resource": resource_id,
+    });
+    Ok((url, pending))
+}
+
+/// Segunda mitad: cambia el código por el token y lo guarda.
+pub fn finish(c: &Connector, pending: &Value, code: &str) -> Result<(), String> {
+    if pending["connector"].as_str() != Some(c.name.as_str()) {
+        return Err("la autorización no corresponde a este conector".into());
+    }
+    let s = |k: &str| pending[k].as_str().unwrap_or_default().to_string();
+    let (redirect, client_id, verifier, resource, endpoint) = (
+        s("redirect"),
+        s("client_id"),
+        s("verifier"),
+        s("resource"),
+        s("token_endpoint"),
+    );
+    let secret = s("client_secret");
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", client_id.as_str()),
+        ("code_verifier", verifier.as_str()),
+        ("resource", resource.as_str()),
+    ];
+    if !secret.is_empty() {
+        form.push(("client_secret", secret.as_str()));
+    }
+    let token = token_request(&http::agent(), &endpoint, &form)?;
+    let saved = merge(
+        &json!({"client_id": client_id, "client_secret": if secret.is_empty() { Value::Null } else { secret.clone().into() },
+                "token_endpoint": endpoint, "resource": resource}),
+        &token,
+    );
+    write_secret(&c.name, &saved).map_err(|e| e.to_string())
+}
+
+/// Abre el navegador de este equipo para autorizar y espera la vuelta (como mucho cinco minutos).
+pub fn login(c: &Connector) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("no se pudo abrir el puerto local: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let (url, pending) = begin(c, &format!("http://127.0.0.1:{port}/callback"))?;
     let opened = std::process::Command::new("xdg-open")
         .arg(&url)
         .stdout(std::process::Stdio::null())
@@ -295,30 +332,8 @@ pub fn login(c: &Connector) -> Result<(), String> {
     if !opened {
         eprintln!("Abre esta dirección para autorizar {}:\n{url}", c.title);
     }
-    let code = wait_for_code(&listener, &state)?;
-    let mut form = vec![
-        ("grant_type", "authorization_code"),
-        ("code", code.as_str()),
-        ("redirect_uri", redirect.as_str()),
-        ("client_id", client_id.as_str()),
-        ("code_verifier", verifier.as_str()),
-        ("resource", resource_id.as_str()),
-    ];
-    let secret = client["client_secret"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    if !secret.is_empty() {
-        form.push(("client_secret", secret.as_str()));
-    }
-    let endpoint = metadata["token_endpoint"].as_str().unwrap_or_default();
-    let token = token_request(&agent, endpoint, &form)?;
-    let saved = merge(
-        &json!({"client_id": client_id, "client_secret": if secret.is_empty() { Value::Null } else { secret.clone().into() },
-                "token_endpoint": endpoint, "resource": resource_id}),
-        &token,
-    );
-    write_secret(&c.name, &saved).map_err(|e| e.to_string())
+    let code = wait_for_code(&listener, pending["state"].as_str().unwrap_or_default())?;
+    finish(c, &pending, &code)
 }
 
 /// Servidor local de un solo uso: espera la redirección del navegador con el código.

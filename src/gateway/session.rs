@@ -154,8 +154,16 @@ impl Sink for WsSink {
             .lock()
             .unwrap()
             .insert(qid.clone(), tx);
-        self.conn.send(json!({"type": "permission_request", "id": qid, "prompt": self.prompt, "question": ask.question,
-            "detail": ask.detail, "tool": ask.call.tool, "timeout": self.conn.confirm.as_secs()}));
+        let mut request = json!({"type": "permission_request", "id": qid, "prompt": self.prompt, "question": ask.question,
+            "detail": ask.detail, "tool": ask.call.tool, "timeout": self.conn.confirm.as_secs()});
+        // Si es de un conector, también los datos sueltos: el móvil lo enseña como tarjeta
+        // («Enviar correo · Para · Asunto…») en vez del JSON recortado.
+        if ask.call.tool == crate::policy::CONNECTOR_TOOL {
+            let i = &ask.call.input;
+            request["connector"] = json!({"name": i["connector"], "title": i["title"], "tool": i["tool"],
+                "toolTitle": i["toolTitle"], "arguments": i["arguments"], "destructive": i["destructive"]});
+        }
+        self.conn.send(request);
         let allow = rx.recv_timeout(self.conn.confirm).unwrap_or(false);
         if self.conn.permissions.lock().unwrap().remove(&qid).is_some() {
             // Sin respuesta a tiempo: es «no», y se le dice al móvil para que quite la pregunta.
@@ -163,6 +171,13 @@ impl Sink for WsSink {
                 .send(json!({"type": "permission_expired", "id": qid}));
         }
         allow
+    }
+
+    fn connector_result(&self, result: &Value) {
+        let mut v = result.clone();
+        v["type"] = "connector_result".into();
+        v["id"] = self.prompt.clone().into();
+        self.conn.send(v);
     }
 
     fn device_tools(&self) -> Vec<Value> {

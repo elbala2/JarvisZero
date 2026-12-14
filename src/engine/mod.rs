@@ -57,6 +57,9 @@ pub trait Sink: Send + Sync {
     fn task_done(&self, _task: &str, _status: &Value) -> bool {
         false
     }
+    /// Lo que ha devuelto un conector (resumido por el puente), para que el cliente lo muestre:
+    /// `connector`, `title`, `tool`, `toolTitle`, `arguments`, `text` y, si lo hay, `data`.
+    fn connector_result(&self, _result: &Value) {}
 }
 
 pub struct Turn<'a> {

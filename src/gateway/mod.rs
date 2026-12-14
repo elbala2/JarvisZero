@@ -193,6 +193,8 @@ pub fn lan_ip() -> Option<IpAddr> {
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// Lo que va tras «?» en la dirección (sin decodificar).
+    pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -227,6 +229,7 @@ pub fn read_request(r: &mut impl BufRead) -> std::io::Result<Request> {
     let mut req = Request {
         method: method.to_string(),
         path: target.split('?').next().unwrap_or("").to_string(),
+        query: target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default(),
         ..Default::default()
     };
     let mut total = line.len();

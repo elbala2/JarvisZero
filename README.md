@@ -217,6 +217,14 @@ Servidor → cliente:
 {"type":"pong"}
 ```
 
+Si lo pide un conector, el `permission_request` trae además `connector`
+(`{"name","title","tool","toolTitle","arguments","destructive"}`) para enseñarlo con sus datos. Y tras
+cada herramienta de conector que no falla, si el turno viene del móvil, llega
+`{"type":"connector_result","id":"p1","connector","title","tool","toolTitle","arguments","text","data"?}`
+(texto recortado a 6000 caracteres; `data` es el contenido estructurado si cabe). Solo es para
+mostrarlo: no hay que contestar.
+
+
 - Cada orden termina con **un** `done` o **un** `error` (`limit: true` si es porque todos los modelos
   están agotados). Tras `cancel`, llega `done` con `"cancelled": true`. Una orden mientras otra sigue en
   marcha recibe `error` (van de una en una).

@@ -38,6 +38,8 @@ pub struct Bridge {
     /// Herramientas del móvil (vacío si el turno no viene del móvil).
     device: Vec<Value>,
     device_call: fn(&str, &Value, Option<&str>) -> Value,
+    /// A dónde se manda el resumen de cada resultado de conector (la puerta del turno).
+    report: fn(&Value),
 }
 
 impl Bridge {
@@ -55,6 +57,7 @@ impl Bridge {
             loaded: false,
             device: Vec::new(),
             device_call: gate_device_call,
+            report: gate_report,
         }
     }
 
@@ -195,7 +198,14 @@ impl Bridge {
             return error_result(&format!("{} no está conectado", r.connector.title));
         };
         match client.call_tool(tool, arguments) {
-            Ok(result) => result,
+            Ok(result) => {
+                // Si el turno viene del móvil, se le enseña lo que ha llegado (lo muestra como tarjeta).
+                if !self.device.is_empty() && result["isError"] != true {
+                    let preview = preview(&r.connector, tool, spec, arguments, &result);
+                    (self.report)(&preview);
+                }
+                result
+            }
             Err(http::Error::Unauthorized) => error_result(&format!(
                 "{} necesita que el usuario lo autorice de nuevo en los ajustes de conectores de Jarvis.",
                 r.connector.title
@@ -226,6 +236,11 @@ impl Bridge {
             text.push_str(&format!(
                 " El usuario te habla desde su móvil: las herramientas «{DEVICE}__…» se ejecutan en el teléfono (su calendario, recordatorios, correo, llamadas…) y el propio móvil le pide confirmación cuando hace falta."
             ));
+            if !names.is_empty() {
+                text.push_str(&format!(
+                    " Si algo se puede hacer tanto en el móvil como con un conector (calendario, correo, contactos, notas…), usa primero la herramienta «{DEVICE}__…». Usa el conector solo si el móvil no la tiene, si devuelve que no está disponible (\"alternativa\": \"servidor\", sin permiso, sin app…) o si el usuario nombra el servicio («en mi Gmail», «en Notion»)."
+                ));
+            }
         }
         text
     }
@@ -281,6 +296,41 @@ fn gate_request(message: &Value, timeout: Duration) -> Result<Value, GateFailure
         }
     })?;
     serde_json::from_str(&line).map_err(|_| GateFailure::Communication)
+}
+
+/// Hasta cuántos caracteres de cada resultado se mandan al cliente para enseñarlo.
+const PREVIEW_CHARS: usize = 6000;
+
+/// El resumen de un resultado de conector que ve el cliente: el texto y, si lo hay, el contenido
+/// estructurado, recortados.
+fn preview(c: &Connector, tool: &str, spec: &Value, arguments: &Value, result: &Value) -> Value {
+    let text: String = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut v = json!({
+        "connector": c.name, "title": c.title, "tool": tool,
+        "toolTitle": spec["title"].as_str().or(spec["annotations"]["title"].as_str()).unwrap_or(tool),
+        "arguments": arguments,
+        "text": text.chars().take(PREVIEW_CHARS).collect::<String>(),
+    });
+    if let Some(data) = result.get("structuredContent").filter(|d| !d.is_null())
+        && data.to_string().len() <= PREVIEW_CHARS
+    {
+        v["data"] = data.clone();
+    }
+    v
+}
+
+/// Avisa a la puerta (sin esperar más de un momento): enseñar el resultado nunca retrasa el turno.
+fn gate_report(preview: &Value) {
+    let _ = gate_request(
+        &json!({"format": "result", "hook": preview}),
+        Duration::from_secs(2),
+    );
 }
 
 /// Las herramientas del móvil, si el turno viene de él.
@@ -527,6 +577,22 @@ mod tests {
             json!({"name": "pc__ask", "prompt": "hola"})
         );
         assert_eq!(b.call("pc__otra", &json!({}), &|_| false)["isError"], true);
+    }
+
+    #[test]
+    fn el_resultado_de_un_conector_se_resume_para_el_movil() {
+        let c = Connector { name: "gmail".into(), url: "https://g".into(), title: "Gmail".into() };
+        let spec = json!({"name": "search_threads", "title": "Buscar correos"});
+        let result = json!({"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+            "structuredContent": {"threads": [{"subject": "Hola"}]}});
+        let p = preview(&c, "search_threads", &spec, &json!({"query": "x"}), &result);
+        assert_eq!(p["text"], "a\nb");
+        assert_eq!(p["toolTitle"], "Buscar correos");
+        assert_eq!(p["data"]["threads"][0]["subject"], "Hola");
+        let big = json!({"content": [{"type": "text", "text": "x".repeat(9000)}], "structuredContent": {"t": "y".repeat(9000)}});
+        let p = preview(&c, "t", &json!({}), &json!({}), &big);
+        assert_eq!(p["text"].as_str().unwrap().len(), PREVIEW_CHARS);
+        assert!(p.get("data").is_none());
     }
 
     #[test]
