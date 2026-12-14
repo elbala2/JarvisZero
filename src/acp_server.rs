@@ -104,6 +104,12 @@ impl AcpSink {
 }
 
 impl Sink for AcpSink {
+    /// Extensión de ACP (los métodos con «_» se pueden ignorar): lo que ha devuelto un conector.
+    fn connector_result(&self, result: &Value) {
+        self.wire.send(json!({"jsonrpc":"2.0","method":"_jarvis_zero/connector_result",
+            "params":{"sessionId":self.session_id,"result":result}}));
+    }
+
     fn emit(&self, out: Out) {
         match out {
             Out::Text(t) => self.chunk(&t, json!({"message":true})),
@@ -129,6 +135,13 @@ impl Sink for AcpSink {
                 "content":[{"type":"content","content":{"type":"text","text":ask.detail}}]},
             "options":[{"optionId":"allow","kind":"allow_once","name":"Permitir"},{"optionId":"reject","kind":"reject_once","name":"Rechazar"}],
             "_meta":{"jarvisZero":{"question":ask.question,"detail":ask.detail,"timeoutSeconds":self.confirm.as_secs()}}});
+        let mut params = params;
+        // Si es de un conector, también sus datos sueltos para enseñarlos legibles.
+        if ask.call.tool == crate::policy::CONNECTOR_TOOL {
+            let i = &ask.call.input;
+            params["_meta"]["jarvisZero"]["connector"] = json!({"name": i["connector"], "title": i["title"], "tool": i["tool"],
+                "toolTitle": i["toolTitle"], "arguments": i["arguments"], "destructive": i["destructive"]});
+        }
         match self
             .wire
             .request("session/request_permission", params, self.confirm)

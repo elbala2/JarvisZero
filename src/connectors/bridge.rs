@@ -199,8 +199,9 @@ impl Bridge {
         };
         match client.call_tool(tool, arguments) {
             Ok(result) => {
-                // Si el turno viene del móvil, se le enseña lo que ha llegado (lo muestra como tarjeta).
-                if !self.device.is_empty() && result["isError"] != true {
+                // Se le enseña al cliente lo que ha llegado (el móvil como tarjeta, el escritorio en el
+                // chat); quien no lo muestre lo ignora.
+                if result["isError"] != true {
                     let preview = preview(&r.connector, tool, spec, arguments, &result);
                     (self.report)(&preview);
                 }
