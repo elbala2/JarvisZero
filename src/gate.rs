@@ -36,7 +36,12 @@ pub struct Gate {
 
 impl Gate {
     pub fn new(workspace: &Path, sink: Arc<dyn Sink>, deny_all: bool) -> Gate {
-        Gate { scope: Scope::new(workspace), sink, approved_at: Mutex::new(None), deny_all }
+        Gate {
+            scope: Scope::new(workspace),
+            sink,
+            approved_at: Mutex::new(None),
+            deny_all,
+        }
     }
 
     /// ¿Se permite? Con el motivo, que algunos programas le pasan al modelo.
@@ -44,20 +49,57 @@ impl Gate {
         if self.deny_all {
             return (false, "Ahora no se pueden usar herramientas.".into());
         }
-        let recent = self.approved_at.lock().unwrap().is_some_and(|t| t.elapsed() < APPROVAL_WINDOW);
+        let recent = self
+            .approved_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < APPROVAL_WINDOW);
         match policy::classify(call, &self.scope, recent) {
             Decision::Allow => (true, String::new()),
             Decision::Deny(why) => (false, why),
-            Decision::Ask { question, detail, .. } => {
-                let ok = self.sink.ask(&Ask { question, detail, call: call.clone() });
+            Decision::Ask {
+                question, detail, ..
+            } => {
+                let ok = self.sink.ask(&Ask {
+                    question,
+                    detail,
+                    call: call.clone(),
+                });
                 if ok {
                     *self.approved_at.lock().unwrap() = Some(Instant::now());
                     (true, "El usuario lo ha permitido.".into())
                 } else {
-                    (false, "El usuario NO lo ha permitido. No lo intentes de otra forma.".into())
+                    (
+                        false,
+                        "El usuario NO lo ha permitido. No lo intentes de otra forma.".into(),
+                    )
                 }
             }
         }
+    }
+}
+
+impl Gate {
+    /// Herramientas del dispositivo conectado (ninguna en los resúmenes).
+    pub fn device_tools(&self) -> Vec<Value> {
+        if self.deny_all {
+            Vec::new()
+        } else {
+            self.sink.device_tools()
+        }
+    }
+
+    pub fn has_device(&self) -> bool {
+        !self.device_tools().is_empty()
+    }
+
+    /// Las herramientas del móvil no pasan por la política: el propio móvil pide confirmación en
+    /// pantalla antes de cualquier acción con efecto fuera (correo, SMS, llamada, web).
+    pub fn device_call(&self, name: &str, arguments: &Value) -> Value {
+        if self.deny_all {
+            return json!({"error": "sin_herramientas", "detail": "Ahora no se pueden usar herramientas."});
+        }
+        self.sink.device_call(name, arguments)
     }
 }
 
@@ -70,11 +112,16 @@ pub struct HookServer {
 impl HookServer {
     pub fn start(gate: Arc<Gate>) -> std::io::Result<HookServer> {
         static N: AtomicU64 = AtomicU64::new(0);
-        let path = crate::config::runtime_dir().join(format!("jarvis-zero-{}-{}.sock", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let path = crate::config::runtime_dir().join(format!(
+            "jarvis-zero-{}-{}.sock",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         // Solo el usuario puede hablar con la puerta.
-        let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        let _ =
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         std::thread::spawn(move || {
@@ -106,19 +153,41 @@ fn serve(conn: UnixStream, gate: &Gate) {
         return;
     }
     let msg: Value = serde_json::from_str(&line).unwrap_or_default();
+    let mut conn = &conn;
+    // El puente pregunta también por las herramientas del móvil y las ejecuta por aquí.
+    match msg["format"].as_str() {
+        Some("device_tools") => {
+            let _ = writeln!(conn, "{}", json!({"tools": gate.device_tools()}));
+            return;
+        }
+        Some("device") => {
+            let result = gate.device_call(
+                msg["hook"]["name"].as_str().unwrap_or(""),
+                &msg["hook"]["arguments"],
+            );
+            let _ = writeln!(conn, "{}", json!({"result": result}));
+            return;
+        }
+        _ => {}
+    }
     let call = match msg["format"].as_str() {
         Some("agy") => policy::from_antigravity_hook(&msg["hook"]),
+        Some("mcp") => policy::from_connector(&msg["hook"]),
         _ => policy::from_claude_hook(&msg["hook"]),
     };
     let (allow, reason) = gate.decide(&call);
-    let mut conn = &conn;
     let _ = writeln!(conn, "{}", json!({"allow": allow, "reason": reason}));
 }
 
 /// `jarvis-zero hook --gate <socket> [--format claude|agy]`: lo que ejecutan los programas antes de
 /// cada herramienta. Lee su entrada, pregunta a la puerta y contesta en el formato del programa.
 pub fn hook_command(args: &[String]) -> i32 {
-    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let format = value("--format").unwrap_or_else(|| "claude".into());
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
@@ -127,14 +196,20 @@ pub fn hook_command(args: &[String]) -> i32 {
         let path = value("--gate").ok_or_else(|| std::io::Error::other("falta --gate"))?;
         let mut s = UnixStream::connect(path)?;
         // El programa espera al hook un rato (70 s); la confirmación se cierra antes.
-        s.set_read_timeout(Some(Duration::from_secs(crate::config::load().confirm_seconds + 10)))?;
+        s.set_read_timeout(Some(Duration::from_secs(
+            crate::config::load().confirm_seconds + 10,
+        )))?;
         writeln!(s, "{}", json!({"format": format, "hook": hook}))?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line)?;
         let r: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-        Ok((r["allow"] == true, r["reason"].as_str().unwrap_or("").to_string()))
+        Ok((
+            r["allow"] == true,
+            r["reason"].as_str().unwrap_or("").to_string(),
+        ))
     };
-    let (allow, reason) = ask().unwrap_or_else(|e| (false, format!("No se pudo consultar a JarvisZero: {e}")));
+    let (allow, reason) =
+        ask().unwrap_or_else(|e| (false, format!("No se pudo consultar a JarvisZero: {e}")));
     let out = if format == "agy" {
         // Antigravity solo frena con `deny`: `allow`/`ask` acaban ejecutándose. Solo dos respuestas.
         json!({"decision": if allow { "auto_approve" } else { "deny" }, "reason": reason})

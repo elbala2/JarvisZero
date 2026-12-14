@@ -32,7 +32,11 @@ struct TermSink {
 
 impl TermSink {
     fn paint(&self, code: &str, text: &str) -> String {
-        if self.color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() }
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
     }
 }
 
@@ -44,7 +48,10 @@ impl Sink for TermSink {
                 let _ = std::io::stdout().flush();
             }
             Out::Tool { name, input } => {
-                let detail = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or("");
+                let detail = input["command"]
+                    .as_str()
+                    .or(input["file_path"].as_str())
+                    .unwrap_or("");
                 eprintln!("{}", self.paint("2", &format!("· {name} {detail}")));
             }
             Out::Notice(t) => eprintln!("{}", self.paint("33", &format!("» {t}"))),
@@ -55,9 +62,21 @@ impl Sink for TermSink {
 
     fn ask(&self, ask: &Ask) -> bool {
         // Se pregunta por la terminal aunque la entrada estándar sea otra cosa.
-        let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return false };
+        let Ok(tty) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        else {
+            return false;
+        };
         let mut w = &tty;
-        let _ = write!(w, "\n{}\n  {}\n¿Permitir? [s/N] ({} s) ", self.paint("1;33", &ask.question), ask.detail, self.confirm.as_secs());
+        let _ = write!(
+            w,
+            "\n{}\n  {}\n¿Permitir? [s/N] ({} s) ",
+            self.paint("1;33", &ask.question),
+            ask.detail,
+            self.confirm.as_secs()
+        );
         let (tx, rx) = mpsc::channel();
         let reader = tty.try_clone();
         std::thread::spawn(move || {
@@ -67,7 +86,10 @@ impl Sink for TermSink {
             let _ = tx.send(line);
         });
         match rx.recv_timeout(self.confirm) {
-            Ok(answer) => matches!(answer.trim().to_lowercase().as_str(), "s" | "si" | "sí" | "y" | "yes"),
+            Ok(answer) => matches!(
+                answer.trim().to_lowercase().as_str(),
+                "s" | "si" | "sí" | "y" | "yes"
+            ),
             Err(_) => {
                 let _ = writeln!(w, "\nSin respuesta: no.");
                 false
@@ -85,7 +107,15 @@ pub fn run(args: &[String]) -> i32 {
     while let Some(a) = it.next() {
         match a.as_str() {
             "-C" | "--cwd" => cwd = it.next().map(PathBuf::from),
-            "-m" | "--models" => models.extend(it.next().map(|m| m.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).unwrap_or_default()),
+            "-m" | "--models" => models.extend(
+                it.next()
+                    .map(|m| {
+                        m.split(',')
+                            .map(|s| s.trim().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            ),
             "-s" | "--session" => resume = it.next().cloned(),
             other => words.push(other.to_string()),
         }
@@ -105,11 +135,19 @@ pub fn run(args: &[String]) -> i32 {
     if !models.is_empty() {
         session.models = models;
     }
-    let agent = Agent { cfg: crate::config::load() };
-    let sink: Arc<dyn Sink> = Arc::new(TermSink { confirm: Duration::from_secs(agent.cfg.confirm_seconds), color: std::io::stderr().is_terminal() });
+    let agent = Agent {
+        cfg: crate::config::load(),
+    };
+    let sink: Arc<dyn Sink> = Arc::new(TermSink {
+        confirm: Duration::from_secs(agent.cfg.confirm_seconds),
+        color: std::io::stderr().is_terminal(),
+    });
     // SAFETY: se instala un manejador que solo usa funciones seguras en señales.
     unsafe {
-        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            on_interrupt as *const () as libc::sighandler_t,
+        );
     }
     let cancelled = AtomicBool::new(false);
     let ask = |text: &str, session: &mut Session| -> bool {
@@ -123,7 +161,11 @@ pub fn run(args: &[String]) -> i32 {
     };
     let ok = if words.is_empty() {
         // Conversación: una orden por línea.
-        eprintln!("JarvisZero · sesión {} · {} (Ctrl+D para salir)", session.id, session.cwd.display());
+        eprintln!(
+            "JarvisZero · sesión {} · {} (Ctrl+D para salir)",
+            session.id,
+            session.cwd.display()
+        );
         let stdin = std::io::stdin();
         loop {
             eprint!("› ");
@@ -137,7 +179,13 @@ pub fn run(args: &[String]) -> i32 {
         }
     } else {
         let ok = ask(&words.join(" "), &mut session);
-        eprintln!("{}", format_args!("(sesión {}: jarvis-zero run -s {} …)", session.id, session.id));
+        eprintln!(
+            "{}",
+            format_args!(
+                "(sesión {}: jarvis-zero run -s {} …)",
+                session.id, session.id
+            )
+        );
         ok
     };
     terminate(PID.load(Ordering::SeqCst));

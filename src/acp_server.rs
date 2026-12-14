@@ -94,7 +94,11 @@ impl AcpSink {
 
     fn chunk(&self, text: &str, meta: Value) {
         // Entre mensajes, una línea en blanco para los clientes que solo concatenan.
-        let sep = if self.first.swap(false, Ordering::SeqCst) { "" } else { "\n\n" };
+        let sep = if self.first.swap(false, Ordering::SeqCst) {
+            ""
+        } else {
+            "\n\n"
+        };
         self.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("{sep}{text}")},"_meta":{"jarvisZero":meta}}));
     }
 }
@@ -106,7 +110,11 @@ impl Sink for AcpSink {
             Out::Notice(t) => self.chunk(&t, json!({"notice":true})),
             Out::Error(e) => self.chunk(&format!("Error: {e}"), json!({"error":true})),
             Out::Tool { name, input } => {
-                let title = input["command"].as_str().or(input["file_path"].as_str()).map(|d| format!("{name}: {d}")).unwrap_or(name.clone());
+                let title = input["command"]
+                    .as_str()
+                    .or(input["file_path"].as_str())
+                    .map(|d| format!("{name}: {d}"))
+                    .unwrap_or(name.clone());
                 self.update(json!({"sessionUpdate":"tool_call","toolCallId":format!("jz-{}", TOOL_N.fetch_add(1, Ordering::SeqCst)),
                     "title":title,"kind":tool_kind(&name),"status":"in_progress","rawInput":input,"_meta":{"jarvisZero":{"tool":name}}}));
             }
@@ -121,8 +129,14 @@ impl Sink for AcpSink {
                 "content":[{"type":"content","content":{"type":"text","text":ask.detail}}]},
             "options":[{"optionId":"allow","kind":"allow_once","name":"Permitir"},{"optionId":"reject","kind":"reject_once","name":"Rechazar"}],
             "_meta":{"jarvisZero":{"question":ask.question,"detail":ask.detail,"timeoutSeconds":self.confirm.as_secs()}}});
-        match self.wire.request("session/request_permission", params, self.confirm) {
-            Some(r) => r["result"]["outcome"]["outcome"] == "selected" && r["result"]["outcome"]["optionId"] == "allow",
+        match self
+            .wire
+            .request("session/request_permission", params, self.confirm)
+        {
+            Some(r) => {
+                r["result"]["outcome"]["outcome"] == "selected"
+                    && r["result"]["outcome"]["optionId"] == "allow"
+            }
             None => false,
         }
     }
@@ -130,12 +144,20 @@ impl Sink for AcpSink {
 
 fn meta<'a>(params: &'a Value, key: &str) -> &'a Value {
     let m = &params["_meta"]["jarvisZero"][key];
-    if m.is_null() { &params["_meta"][key] } else { m }
+    if m.is_null() {
+        &params["_meta"][key]
+    } else {
+        m
+    }
 }
 
 fn apply_meta(session: &mut Session, params: &Value) {
     if let Some(models) = meta(params, "models").as_array() {
-        session.models = models.iter().filter_map(Value::as_str).map(String::from).collect();
+        session.models = models
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
     }
     if let Some(system) = meta(params, "systemPrompt").as_str() {
         session.system = system.into();
@@ -150,7 +172,12 @@ fn prompt_text(params: &Value) -> String {
         .flatten()
         .filter_map(|b| match b["type"].as_str() {
             Some("text") => b["text"].as_str().map(String::from),
-            Some("resource") => b["resource"]["text"].as_str().map(|t| format!("<archivo ruta=\"{}\">\n{t}\n</archivo>", b["resource"]["uri"].as_str().unwrap_or(""))),
+            Some("resource") => b["resource"]["text"].as_str().map(|t| {
+                format!(
+                    "<archivo ruta=\"{}\">\n{t}\n</archivo>",
+                    b["resource"]["uri"].as_str().unwrap_or("")
+                )
+            }),
             Some("resource_link") => b["uri"].as_str().map(|u| format!("(archivo: {u})")),
             _ => None,
         })
@@ -159,17 +186,28 @@ fn prompt_text(params: &Value) -> String {
 }
 
 pub fn serve() -> i32 {
-    let agent = Arc::new(Agent { cfg: crate::config::load() });
-    let wire = Wire { out: Arc::new(Mutex::new(std::io::stdout())), pending: Pending::default(), next_id: Arc::new(AtomicI64::new(1000)) };
+    let agent = Arc::new(Agent {
+        cfg: crate::config::load(),
+    });
+    let wire = Wire {
+        out: Arc::new(Mutex::new(std::io::stdout())),
+        pending: Pending::default(),
+        next_id: Arc::new(AtomicI64::new(1000)),
+    };
     let mut live: HashMap<String, Arc<Live>> = HashMap::new();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
         let id = msg["id"].clone();
         let params = &msg["params"];
         let Some(method) = msg["method"].as_str() else {
             // Respuesta del cliente a una petición nuestra.
-            if let Some(tx) = id.as_i64().and_then(|i| wire.pending.lock().unwrap().remove(&i)) {
+            if let Some(tx) = id
+                .as_i64()
+                .and_then(|i| wire.pending.lock().unwrap().remove(&i))
+            {
                 let _ = tx.send(msg.clone());
             }
             continue;
@@ -268,13 +306,19 @@ mod tests {
     #[test]
     fn junta_el_texto_de_la_orden() {
         let p = json!({"prompt":[{"type":"text","text":"Mira esto"},{"type":"resource","resource":{"uri":"file:///a.txt","text":"hola"}},{"type":"image","data":"x"}]});
-        assert_eq!(prompt_text(&p), "Mira esto\n<archivo ruta=\"file:///a.txt\">\nhola\n</archivo>");
+        assert_eq!(
+            prompt_text(&p),
+            "Mira esto\n<archivo ruta=\"file:///a.txt\">\nhola\n</archivo>"
+        );
     }
 
     #[test]
     fn lee_las_extensiones() {
         let mut s = Session::default();
-        apply_meta(&mut s, &json!({"_meta":{"jarvisZero":{"models":["codex","claude:haiku"],"systemPrompt":"Eres Jarvis"}}}));
+        apply_meta(
+            &mut s,
+            &json!({"_meta":{"jarvisZero":{"models":["codex","claude:haiku"],"systemPrompt":"Eres Jarvis"}}}),
+        );
         assert_eq!(s.models, ["codex", "claude:haiku"]);
         assert_eq!(s.system, "Eres Jarvis");
     }

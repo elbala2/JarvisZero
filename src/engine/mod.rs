@@ -5,6 +5,7 @@ pub mod acp_client;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod local;
 pub mod opencode;
 
 use crate::fallback::Candidate;
@@ -23,7 +24,10 @@ pub enum Out {
     /// Un mensaje completo del modelo.
     Text(String),
     /// Va a usar una herramienta (ya con nombres de Claude cuando se puede: `Bash`, `Write`…).
-    Tool { name: String, input: Value },
+    Tool {
+        name: String,
+        input: Value,
+    },
     /// El identificador de la conversación en ese programa (para retomarla).
     Session(String),
     Error(String),
@@ -36,6 +40,23 @@ pub trait Sink: Send + Sync {
     fn emit(&self, out: Out);
     /// Pregunta al usuario. Si no contesta a tiempo, `false`.
     fn ask(&self, ask: &Ask) -> bool;
+    /// Herramientas de un dispositivo conectado (el móvil, por el gateway), en forma de MCP
+    /// (`name`, `description`, `inputSchema`). Las ofrece el puente como `movil__<nombre>`.
+    fn device_tools(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Ejecuta una herramienta del dispositivo y devuelve su resultado (un objeto JSON).
+    fn device_call(&self, _name: &str, _arguments: &Value) -> Value {
+        serde_json::json!({"error": "sin_dispositivo", "detail": "no hay ningún móvil conectado"})
+    }
+    /// La etapa en curso de una tarea encargada a un equipo («Compilando…»). Llega con la señal de
+    /// actividad (cada ~5 s); quien no la muestre la ignora.
+    fn stage(&self, _task: &str, _stage: &str) {}
+    /// Una tarea encargada ha terminado y ninguna llamada del modelo esperaba su resultado: se avisa
+    /// a quien la encargó. `true` si le ha llegado.
+    fn task_done(&self, _task: &str, _status: &Value) -> bool {
+        false
+    }
 }
 
 pub struct Turn<'a> {
@@ -51,6 +72,8 @@ pub struct Turn<'a> {
     pub sink: &'a dyn Sink,
     /// El proceso en marcha, para poder cancelarlo.
     pub pid: &'a AtomicI32,
+    /// La configuración del modelo local (para el programa «local»).
+    pub local: &'a crate::config::LocalConfig,
 }
 
 pub fn run(turn: &Turn) -> std::io::Result<()> {
@@ -59,7 +82,10 @@ pub fn run(turn: &Turn) -> std::io::Result<()> {
         "codex" => codex::run(turn),
         "antigravity" => antigravity::run(turn),
         "opencode" => opencode::run(turn),
-        other => Err(std::io::Error::other(format!("programa desconocido: {other}"))),
+        "local" => local::run(turn),
+        other => Err(std::io::Error::other(format!(
+            "programa desconocido: {other}"
+        ))),
     }
 }
 
@@ -69,8 +95,17 @@ pub fn first_message(turn: &Turn, note: &str) -> String {
     if turn.resume.is_some() {
         return turn.prompt.to_string();
     }
-    let head = [turn.system.trim(), note.trim()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n\n");
-    if head.is_empty() { turn.prompt.to_string() } else { format!("{head}\n\n{}", turn.prompt) }
+    let head = [turn.system.trim(), note.trim()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if head.is_empty() {
+        turn.prompt.to_string()
+    } else {
+        format!("{head}\n\n{}", turn.prompt)
+    }
 }
 
 /// Nota común: el espacio de trabajo y cómo funcionan los permisos.
@@ -115,13 +150,20 @@ pub fn apply_keys(command: &mut Command, candidate: &Candidate) -> std::io::Resu
             command.env(variable, k);
             Ok(())
         }
-        None => Err(std::io::Error::other(format!("falta la clave de API de {} ({variable})", candidate.name()))),
+        None => Err(std::io::Error::other(format!(
+            "falta la clave de API de {} ({variable})",
+            candidate.name()
+        ))),
     }
 }
 
 /// Lanza el programa en el espacio de trabajo y entrega cada línea JSON que escribe. Si acaba mal,
 /// lo último de su salida de error llega como `Out::Error`.
-pub fn run_json_lines(mut command: Command, turn: &Turn, mut on_event: impl FnMut(&Value)) -> std::io::Result<()> {
+pub fn run_json_lines(
+    mut command: Command,
+    turn: &Turn,
+    mut on_event: impl FnMut(&Value),
+) -> std::io::Result<()> {
     let program = command.get_program().to_string_lossy().into_owned();
     die_with_parent(&mut command);
     let mut child = command
@@ -148,7 +190,11 @@ pub fn run_json_lines(mut command: Command, turn: &Turn, mut on_event: impl FnMu
     let status = child.wait()?;
     turn.pid.store(0, Ordering::SeqCst);
     let err = err_thread.join().unwrap_or_default();
-    if !status.success() && status.signal() != Some(15) && status.signal() != Some(9) && !err.trim().is_empty() {
+    if !status.success()
+        && status.signal() != Some(15)
+        && status.signal() != Some(9)
+        && !err.trim().is_empty()
+    {
         turn.sink.emit(Out::Error(tail(err.trim(), 300)));
     }
     Ok(())

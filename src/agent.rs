@@ -37,9 +37,19 @@ fn sessions_dir() -> PathBuf {
 
 impl Session {
     pub fn new(cwd: PathBuf) -> Session {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let id = format!("jz-{}-{:x}", now.as_millis(), std::process::id() ^ now.subsec_nanos());
-        Session { id, cwd, ..Default::default() }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let id = format!(
+            "jz-{}-{:x}",
+            now.as_millis(),
+            std::process::id() ^ now.subsec_nanos()
+        );
+        Session {
+            id,
+            cwd,
+            ..Default::default()
+        }
     }
 
     pub fn load(id: &str) -> Option<Session> {
@@ -47,8 +57,18 @@ impl Session {
         if id.is_empty() || id.contains('/') || id.starts_with('.') {
             return None;
         }
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(sessions_dir().join(format!("{id}.json"))).ok()?).ok()?;
-        let strings = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions_dir().join(format!("{id}.json"))).ok()?,
+        )
+        .ok()?;
+        let strings = |k: &str| {
+            v[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        };
         Some(Session {
             id: id.into(),
             cwd: PathBuf::from(v["cwd"].as_str()?),
@@ -76,14 +96,17 @@ impl Session {
         }
     }
 
-    fn note(&mut self, who: &str, text: &str) {
+    pub fn note(&mut self, who: &str, text: &str) {
         self.transcript.push((who.into(), text.into()));
         let excess = self.transcript.len().saturating_sub(TRANSCRIPT_MAX);
         self.transcript.drain(..excess);
     }
 
     fn transcript_text(&self) -> String {
-        self.transcript.iter().map(|(who, t)| format!("[{who}] {t}\n")).collect()
+        self.transcript
+            .iter()
+            .map(|(who, t)| format!("[{who}] {t}\n"))
+            .collect()
     }
 }
 
@@ -112,7 +135,15 @@ struct Attempt {
 
 impl Attempt {
     fn new(inner: Arc<dyn Sink>, forward: bool) -> Attempt {
-        Attempt { inner, forward, acted: AtomicBool::new(false), limit: Mutex::default(), error: Mutex::default(), session: Mutex::default(), texts: Mutex::default() }
+        Attempt {
+            inner,
+            forward,
+            acted: AtomicBool::new(false),
+            limit: Mutex::default(),
+            error: Mutex::default(),
+            session: Mutex::default(),
+            texts: Mutex::default(),
+        }
     }
 }
 
@@ -143,6 +174,35 @@ impl Sink for Attempt {
     fn ask(&self, ask: &Ask) -> bool {
         self.inner.ask(ask)
     }
+
+    fn device_tools(&self) -> Vec<Value> {
+        self.inner.device_tools()
+    }
+
+    fn device_call(&self, name: &str, arguments: &Value) -> Value {
+        self.inner.device_call(name, arguments)
+    }
+}
+
+/// Un cliente al que no se le pregunta: todo lo que habría que confirmar es «no».
+struct NoAsk(Arc<dyn Sink>);
+
+impl Sink for NoAsk {
+    fn emit(&self, out: Out) {
+        self.0.emit(out)
+    }
+
+    fn ask(&self, _: &Ask) -> bool {
+        false
+    }
+
+    fn device_tools(&self) -> Vec<Value> {
+        self.0.device_tools()
+    }
+
+    fn device_call(&self, name: &str, arguments: &Value) -> Value {
+        self.0.device_call(name, arguments)
+    }
 }
 
 pub struct Agent {
@@ -152,13 +212,37 @@ pub struct Agent {
 impl Agent {
     /// Un turno: el primer modelo disponible contesta; si llega a su límite antes de hacer nada, el
     /// siguiente. Devuelve el error si ninguno pudo.
-    pub fn prompt(&self, session: &mut Session, text: &str, sink: Arc<dyn Sink>, pid: &AtomicI32, cancelled: &AtomicBool) -> Result<(), String> {
-        let models = if session.models.is_empty() { self.cfg.models.clone() } else { session.models.clone() };
-        let chain = fallback::chain(&models);
+    pub fn prompt(
+        &self,
+        session: &mut Session,
+        text: &str,
+        sink: Arc<dyn Sink>,
+        pid: &AtomicI32,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        // `permissions = "deny"`: nadie a quien preguntar; lo que habría que preguntar se deniega.
+        let sink: Arc<dyn Sink> = if self.cfg.permissions == "deny" {
+            Arc::new(NoAsk(sink))
+        } else {
+            sink
+        };
+        let models = if session.models.is_empty() {
+            self.cfg.models.clone()
+        } else {
+            session.models.clone()
+        };
+        let chain = crate::local::with_fallback(fallback::chain(&models), &self.cfg.local);
         if chain.is_empty() {
-            return Err(format!("no hay ningún modelo válido en la lista ({})", models.join(", ")));
+            return Err(format!(
+                "no hay ningún modelo válido en la lista ({})",
+                models.join(", ")
+            ));
         }
-        let system = if session.system.trim().is_empty() { self.cfg.system_prompt.clone() } else { session.system.clone() };
+        let system = if session.system.trim().is_empty() {
+            self.cfg.system_prompt.clone()
+        } else {
+            session.system.clone()
+        };
         let previous = session.transcript_text();
         session.note("usuario", text);
         session.save();
@@ -176,7 +260,18 @@ impl Agent {
                 let attempt = Arc::new(Attempt::new(sink.clone(), false));
                 let gate = Arc::new(Gate::new(&session.cwd, attempt.clone(), true));
                 let request = summary_request(&previous);
-                let turn = Turn { candidate: &candidate, workspace: &session.cwd, prompt: &request, system: &system, resume: None, tools: false, gate, sink: attempt.as_ref(), pid };
+                let turn = Turn {
+                    candidate: &candidate,
+                    workspace: &session.cwd,
+                    prompt: &request,
+                    system: &system,
+                    resume: None,
+                    tools: false,
+                    gate,
+                    sink: attempt.as_ref(),
+                    pid,
+                    local: &self.cfg.local,
+                };
                 if let Err(e) = engine::run(&turn) {
                     attempt.emit(Out::Error(e.to_string()));
                 }
@@ -184,24 +279,55 @@ impl Agent {
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                match (attempt.limit.lock().unwrap().take(), attempt.error.lock().unwrap().take()) {
+                match (
+                    attempt.limit.lock().unwrap().take(),
+                    attempt.error.lock().unwrap().take(),
+                ) {
                     (Some(l), _) => limit = Some(l),
                     (None, Some(e)) if summary.trim().is_empty() => {
                         last_error = e;
                         // Otro fallo de este programa (no instalado, sin sesión iniciada…): se prueba el siguiente.
                         if let Some(next) = candidates.peek() {
-                            sink.emit(Out::Notice(format!("{} no está disponible ({}). {}", candidate.name(), engine::tail(&last_error, 160), switch_notice(next))));
+                            sink.emit(Out::Notice(format!(
+                                "{} no está disponible ({}). {}",
+                                candidate.name(),
+                                engine::tail(&last_error, 160),
+                                switch_notice(next)
+                            )));
                         }
                         continue;
                     }
-                    _ => message = format!("<resumen-previo>\n{}\n</resumen-previo>\n\n{text}", summary.trim()),
+                    _ => {
+                        message = format!(
+                            "<resumen-previo>\n{}\n</resumen-previo>\n\n{text}",
+                            summary.trim()
+                        )
+                    }
                 }
             }
             if limit.is_none() {
-                let resume = if changed { None } else { session.backend_session.clone().filter(|_| session.current.as_deref() == Some(key.as_str())) };
+                let resume = if changed {
+                    None
+                } else {
+                    session
+                        .backend_session
+                        .clone()
+                        .filter(|_| session.current.as_deref() == Some(key.as_str()))
+                };
                 let attempt = Arc::new(Attempt::new(sink.clone(), true));
                 let gate = Arc::new(Gate::new(&session.cwd, attempt.clone(), false));
-                let turn = Turn { candidate: &candidate, workspace: &session.cwd, prompt: &message, system: &system, resume: resume.as_deref(), tools: true, gate, sink: attempt.as_ref(), pid };
+                let turn = Turn {
+                    candidate: &candidate,
+                    workspace: &session.cwd,
+                    prompt: &message,
+                    system: &system,
+                    resume: resume.as_deref(),
+                    tools: true,
+                    gate,
+                    sink: attempt.as_ref(),
+                    pid,
+                    local: &self.cfg.local,
+                };
                 if let Err(e) = engine::run(&turn) {
                     attempt.emit(Out::Error(e.to_string()));
                 }
@@ -216,7 +342,12 @@ impl Agent {
                         // No ha llegado a hacer nada: otro programa puede atenderlo.
                         last_error = e.clone();
                         if let Some(next) = candidates.peek() {
-                            sink.emit(Out::Notice(format!("{} ha fallado ({}). {}", candidate.name(), engine::tail(e, 160), switch_notice(next))));
+                            sink.emit(Out::Notice(format!(
+                                "{} ha fallado ({}). {}",
+                                candidate.name(),
+                                engine::tail(e, 160),
+                                switch_notice(next)
+                            )));
                             continue;
                         }
                         return Err(last_error);
@@ -246,6 +377,10 @@ impl Agent {
             }
         }
         session.save();
-        Err(if last_error.is_empty() { "ningún modelo ha podido responder".into() } else { last_error })
+        Err(if last_error.is_empty() {
+            "ningún modelo ha podido responder".into()
+        } else {
+            last_error
+        })
     }
 }

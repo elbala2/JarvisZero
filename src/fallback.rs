@@ -7,7 +7,16 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-pub const ENGINES: &[&str] = &["claude", "claude-api", "codex", "codex-api", "antigravity", "antigravity-api", "opencode"];
+pub const ENGINES: &[&str] = &[
+    "claude",
+    "claude-api",
+    "codex",
+    "codex-api",
+    "antigravity",
+    "antigravity-api",
+    "opencode",
+    "local",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -20,7 +29,10 @@ pub struct Candidate {
 impl Candidate {
     pub fn parse(entry: &str) -> Option<Candidate> {
         let (engine, model) = entry.trim().split_once(':').unwrap_or((entry.trim(), ""));
-        let c = Candidate { engine: engine.trim().to_lowercase(), model: model.trim().to_string() };
+        let c = Candidate {
+            engine: engine.trim().to_lowercase(),
+            model: model.trim().to_string(),
+        };
         ENGINES.contains(&c.engine.as_str()).then_some(c)
     }
 
@@ -34,7 +46,11 @@ impl Candidate {
     }
 
     pub fn key(&self) -> String {
-        if self.model.is_empty() { self.engine.clone() } else { format!("{}:{}", self.engine, self.model) }
+        if self.model.is_empty() {
+            self.engine.clone()
+        } else {
+            format!("{}:{}", self.engine, self.model)
+        }
     }
 
     pub fn name(&self) -> String {
@@ -43,6 +59,7 @@ impl Candidate {
             "codex" => "Codex",
             "antigravity" => "Antigravity",
             "opencode" => "OpenCode",
+            "local" => "Modelo local",
             other => other,
         };
         format!("{program} {}", self.model).trim().to_string()
@@ -52,7 +69,11 @@ impl Candidate {
 /// La lista sin repetidos ni programas desconocidos.
 pub fn chain(entries: &[String]) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
-    for c in entries.iter().flat_map(|e| e.split(',')).filter_map(Candidate::parse) {
+    for c in entries
+        .iter()
+        .flat_map(|e| e.split(','))
+        .filter_map(Candidate::parse)
+    {
         if !out.contains(&c) {
             out.push(c);
         }
@@ -65,14 +86,25 @@ fn exhausted_path() -> PathBuf {
 }
 
 fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// Modelo → hasta cuándo (segundos desde 1970) está agotado. Solo los vigentes.
 pub fn exhausted() -> serde_json::Map<String, Value> {
-    let all: Value = std::fs::read_to_string(exhausted_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let all: Value = std::fs::read_to_string(exhausted_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     let now = now();
-    all.as_object().cloned().unwrap_or_default().into_iter().filter(|(_, until)| until.as_f64().is_some_and(|u| u > now)).collect()
+    all.as_object()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, until)| until.as_f64().is_some_and(|u| u > now))
+        .collect()
 }
 
 fn save(map: serde_json::Map<String, Value>) {
@@ -104,7 +136,11 @@ pub fn mark_working(c: &Candidate) -> bool {
 /// Quita los agotados; si lo están todos, se vuelven a probar todos.
 pub fn available(chain: Vec<Candidate>) -> Vec<Candidate> {
     let map = exhausted();
-    let free: Vec<Candidate> = chain.iter().filter(|c| !map.contains_key(&c.key())).cloned().collect();
+    let free: Vec<Candidate> = chain
+        .iter()
+        .filter(|c| !map.contains_key(&c.key()))
+        .cloned()
+        .collect();
     if free.is_empty() { chain } else { free }
 }
 
@@ -112,11 +148,24 @@ pub fn available(chain: Vec<Candidate>) -> Vec<Candidate> {
 pub fn is_limit(error: &str) -> bool {
     let error = error.to_lowercase();
     [
-        "usage limit", "usage_limit", "rate limit", "rate_limit", "hit your limit", "limit reached",
-        "session limit", "weekly limit", "quota", "resource_exhausted", "resource exhausted",
-        "too many requests", "status 429",
+        "usage limit",
+        "usage_limit",
+        "rate limit",
+        "rate_limit",
+        "hit your limit",
+        "limit reached",
+        "session limit",
+        "weekly limit",
+        "quota",
+        "resource_exhausted",
+        "resource exhausted",
+        "too many requests",
+        "status 429",
         // Antigravity: cuota del modelo, créditos, saldo y capacidad del modelo.
-        "exhausted your", "out of credits", "prepaid balance is insufficient", "capacity on this model",
+        "exhausted your",
+        "out of credits",
+        "prepaid balance is insufficient",
+        "capacity on this model",
     ]
     .iter()
     .any(|p| error.contains(p))
@@ -128,22 +177,32 @@ mod tests {
 
     #[test]
     fn la_cadena_respeta_el_orden_y_no_repite() {
-        let c = chain(&["codex-api, claude:haiku".into(), "claude:haiku".into(), "opencode:openrouter/x:free".into(), "nada".into()]);
+        let c = chain(&[
+            "codex-api, claude:haiku".into(),
+            "claude:haiku".into(),
+            "opencode:openrouter/x:free".into(),
+            "nada".into(),
+        ]);
         let names: Vec<String> = c.iter().map(Candidate::name).collect();
-        assert_eq!(names, ["Codex", "Claude haiku", "OpenCode openrouter/x:free"]);
+        assert_eq!(
+            names,
+            ["Codex", "Claude haiku", "OpenCode openrouter/x:free"]
+        );
         assert!(c[0].api() && c[0].program() == "codex");
     }
 
     #[test]
     fn agotado_se_salta_y_vuelve_al_responder() {
-        let dir = std::env::temp_dir().join(format!("jz-fallback-{}", std::process::id()));
-        // SAFETY: solo esta prueba del módulo toca el estado.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
+        crate::config::test_state_dir();
         let a = Candidate::parse("opencode:a").unwrap();
         let b = Candidate::parse("opencode:b").unwrap();
         mark_exhausted(&a, 30.0);
         assert_eq!(available(vec![a.clone(), b.clone()]), [b.clone()]);
-        assert_eq!(available(vec![a.clone()]), [a.clone()], "si todos lo están, se prueban igual");
+        assert_eq!(
+            available(vec![a.clone()]),
+            [a.clone()],
+            "si todos lo están, se prueban igual"
+        );
         assert!(mark_working(&a));
         assert!(!mark_working(&a));
         assert_eq!(available(vec![a.clone(), b]).len(), 2);
@@ -152,7 +211,9 @@ mod tests {
     #[test]
     fn distingue_los_limites_de_otros_errores() {
         assert!(is_limit("You've hit your limit · resets 7pm"));
-        assert!(is_limit("Individual quota reached. Please upgrade your subscription"));
+        assert!(is_limit(
+            "Individual quota reached. Please upgrade your subscription"
+        ));
         assert!(is_limit("429 RESOURCE_EXHAUSTED"));
         assert!(!is_limit("connection refused"));
     }
