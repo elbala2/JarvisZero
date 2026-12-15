@@ -46,7 +46,7 @@ jarvis-zero models                                      # la lista y cuáles est
 # «local» es el modelo pequeño de este ordenador (ver «Modelo local»).
 models = ["claude:opus", "codex", "antigravity:gemini-4-hydrogen-medium", "opencode:opencode/deepseek-v4.1-flash-free"]
 cooldown_minutes = 30   # cuánto se deja sin probar un modelo agotado
-confirm_seconds = 55    # plazo para responder a una confirmación; después es «no»
+confirm_seconds = 180   # plazo para responder a una confirmación; después es «no»
 system_prompt = ""      # instrucciones de sistema por defecto
 permissions = "ask"     # ask: lo que toque preguntar se pregunta; deny: se deniega sin preguntar
 ```
@@ -202,6 +202,11 @@ Cliente → servidor:
   móvil (forma MCP: `name`, `description`, `inputSchema`; o `parameters` como en OpenAI). Sin `tools`
   se usan las nueve del contrato (§7). Si `protocol` no es 1: `error` y cierre 4400.
 - **`permission_reply`**: respuesta a un `permission_request`. Si no llega en `confirm_seconds`, es «no».
+  Se pregunta en el dispositivo desde el que el usuario dio la última orden, aunque la tarea la encargara
+  otro; si no puede enseñarla, en otro cliente conectado, y si una tarea del PC se queda sin nadie a quien
+  preguntar, se espera a que alguno vuelva hasta agotar el plazo. Un cliente sin turno en marcha solo recibe
+  preguntas si puso `"background_permissions": true` en su `hello`. `permission_expired` quita la pregunta
+  (plazo agotado, cancelada o enviada a otro dispositivo).
 
 Servidor → cliente:
 
@@ -210,7 +215,7 @@ Servidor → cliente:
 {"type":"delta","id":"p1","text":"Mañana tienes…"}
 {"type":"info","id":"p1","text":"Usando Bash: listar archivos","tool":"Bash"}
 {"type":"tool_call","id":"c1","prompt":"p1","name":"calendar_create_event","args":{…}}
-{"type":"permission_request","id":"q1","prompt":"p1","question":"Necesito permiso para …","detail":"…","tool":"Bash","timeout":55}
+{"type":"permission_request","id":"q1","prompt":"p1","question":"Necesito permiso para …","detail":"…","tool":"Bash","timeout":180}
 {"type":"permission_expired","id":"q1"}
 {"type":"done","id":"p1","brain":"claude:opus"}
 {"type":"error","id":"p1","message":"…","limit":false}

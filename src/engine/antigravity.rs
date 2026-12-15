@@ -43,7 +43,7 @@ pub fn guard(home: &Path, workspace: &Path, hook_command: &str) -> Result<(), St
         ));
     }
     let config = json!({"jarvis-zero": {"PreToolUse": [{"matcher": ".*", "hooks": [
-        {"type": "command", "command": hook_command, "timeout": 70}]}]}});
+        {"type": "command", "command": hook_command, "timeout": crate::gate::hook_timeout()}]}]}});
     let file = workspace.join(".agents/hooks.json");
     std::fs::create_dir_all(file.parent().unwrap())
         .and_then(|_| std::fs::write(&file, config.to_string()))

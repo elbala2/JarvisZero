@@ -13,6 +13,7 @@
 //! Las acciones peligrosas que pida el modelo pasan por la misma puerta y política que el resto
 //! ([`crate::gate`]); si hay que preguntar, se pregunta al móvil (`permission_request`).
 
+pub mod clients;
 pub mod device;
 #[cfg(test)]
 mod e2e;
@@ -45,6 +46,8 @@ pub struct Server {
     pub workspace: PathBuf,
     /// Equipos del usuario conectados como nodos (protocolo v2).
     pub nodes: Arc<nodes::Nodes>,
+    /// Los clientes conectados (para preguntar en el dispositivo que usa el usuario).
+    pub clients: Arc<clients::Clients>,
 }
 
 impl Server {
@@ -59,6 +62,7 @@ impl Server {
             token,
             workspace,
             nodes: Arc::default(),
+            clients: Arc::default(),
         }
     }
 

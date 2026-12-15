@@ -34,7 +34,7 @@ pub fn args(turn: &Turn, hook_command: &str, bridge: Option<&(String, Value)>) -
         ]);
     }
     let settings = json!({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
-        {"type": "command", "command": hook_command, "timeout": 70}]}]}});
+        {"type": "command", "command": hook_command, "timeout": crate::gate::hook_timeout()}]}]}});
     args.extend(["--settings".into(), settings.to_string()]);
     if let Some((exe, env)) = bridge {
         let servers = json!({"mcpServers": {crate::connectors::SERVER: {"type": "stdio", "command": exe, "args": ["mcp"], "env": env}}});

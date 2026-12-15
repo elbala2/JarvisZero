@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 /// Cuánto vale una aprobación para lo arriesgado pero no brusco.
 const APPROVAL_WINDOW: Duration = Duration::from_secs(600);
 
+/// Segundos que el programa deja al hook. Siempre más de lo que espera el hook ([`hook_command`]) y este
+/// más que la confirmación: si el programa lo cortara antes, podría seguir sin permiso.
+pub fn hook_timeout() -> u64 {
+    crate::config::load().confirm_seconds + 20
+}
+
 /// Lo que se pregunta al usuario.
 #[derive(Clone, Debug)]
 pub struct Ask {
@@ -207,7 +213,7 @@ pub fn hook_command(args: &[String]) -> i32 {
     let ask = || -> std::io::Result<(bool, String)> {
         let path = value("--gate").ok_or_else(|| std::io::Error::other("falta --gate"))?;
         let mut s = UnixStream::connect(path)?;
-        // El programa espera al hook un rato (70 s); la confirmación se cierra antes.
+        // El programa espera al hook algo más ([`hook_timeout`]); la confirmación se cierra antes.
         s.set_read_timeout(Some(Duration::from_secs(
             crate::config::load().confirm_seconds + 10,
         )))?;

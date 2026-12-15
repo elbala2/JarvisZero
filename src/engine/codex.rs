@@ -207,6 +207,11 @@ pub fn bridge_settings(exe: &str, env: &Value) -> Vec<String> {
         format!("mcp_servers.{server}.args=[\"mcp\"]"),
         format!("mcp_servers.{server}.env={{{env_table}}}"),
         format!("mcp_servers.{server}.default_tools_approval_mode=\"approve\""),
+        // La herramienta puede esperar a que el usuario confirme antes de empezar.
+        format!(
+            "mcp_servers.{server}.tool_timeout_sec={}",
+            crate::gate::hook_timeout() + crate::gateway::DEVICE_TIMEOUT_SECONDS + 30
+        ),
     ]
 }
 

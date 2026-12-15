@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Plazo para el primer mensaje (`hello`).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +30,14 @@ pub struct Conn {
     permissions: Mutex<HashMap<String, Sender<bool>>>,
     device_tools: Vec<Value>,
     confirm: Duration,
+    /// El dispositivo que hay al otro lado (clase y nombre).
+    pub(super) device: String,
+    /// El cliente enseña preguntas de permiso aunque no tenga un turno en marcha
+    /// (`hello.background_permissions`).
+    background: bool,
+    clients: Arc<super::clients::Clients>,
+    /// Cuántas veces se ha cancelado (para notar una cancelación mientras se espera).
+    cancels: AtomicU64,
     pid: AtomicI32,
     cancelled: AtomicBool,
     busy: AtomicBool,
@@ -79,7 +87,13 @@ impl Conn {
         result.map_err(|why| format!("el dispositivo no ha generado la respuesta: {why}"))?
     }
 
+    /// ¿Puede enseñar ahora una pregunta de permiso?
+    pub(super) fn can_ask(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && (self.background || self.busy.load(Ordering::SeqCst))
+    }
+
     fn cancel(&self) {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(true, Ordering::SeqCst);
         terminate(self.pid.load(Ordering::SeqCst));
         self.release_waits();
@@ -91,6 +105,9 @@ pub struct WsSink {
     conn: Arc<Conn>,
     prompt: String,
     first: AtomicBool,
+    /// Recibe las preguntas de una tarea encargada a un nodo, que sigue aunque el turno acabe o la
+    /// conexión se corte.
+    task: bool,
 }
 
 /// Una línea para `info` cuando el modelo usa una herramienta del PC.
@@ -115,6 +132,59 @@ pub fn tool_info(name: &str, input: &Value) -> String {
         format!("Usando {short}")
     } else {
         format!("Usando {short}: {detail}")
+    }
+}
+
+/// Cada cuánto se mira, mientras se espera una confirmación, si hay que dejar de esperarla.
+const ASK_POLL: Duration = Duration::from_millis(200);
+
+impl WsSink {
+    /// Pregunta a un cliente. `None`: se ha ido (o ya no puede enseñarla) sin contestar; hay que buscar otro.
+    fn ask_on(
+        &self,
+        target: &Arc<Conn>,
+        ask: &Ask,
+        deadline: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        let qid = target.id("q");
+        let (tx, rx) = channel();
+        target.permissions.lock().unwrap().insert(qid.clone(), tx);
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let mut request = json!({"type": "permission_request", "id": qid, "question": ask.question,
+            "detail": ask.detail, "tool": ask.call.tool, "timeout": left().as_secs_f64().ceil() as u64});
+        // El turno solo le dice algo a quien lo pidió.
+        if Arc::ptr_eq(target, &self.conn) {
+            request["prompt"] = self.prompt.clone().into();
+        }
+        // Si es de un conector, también los datos sueltos: el móvil lo enseña como tarjeta
+        // («Enviar correo · Para · Asunto…») en vez del JSON recortado.
+        if ask.call.tool == crate::policy::CONNECTOR_TOOL {
+            let i = &ask.call.input;
+            request["connector"] = json!({"name": i["connector"], "title": i["title"], "tool": i["tool"],
+                "toolTitle": i["toolTitle"], "arguments": i["arguments"], "destructive": i["destructive"]});
+        }
+        target.send(request);
+        let outcome = loop {
+            match rx.recv_timeout(ASK_POLL.min(left())) {
+                Ok(allow) => return Some(allow),
+                // Soltada: el cliente se ha ido o el usuario ha cancelado en él.
+                Err(RecvTimeoutError::Disconnected) => {
+                    break (!target.closed.load(Ordering::SeqCst)).then_some(false);
+                }
+                Err(RecvTimeoutError::Timeout) if stop() || left().is_zero() => break Some(false),
+                Err(RecvTimeoutError::Timeout) if !target.can_ask() => break None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        target.permissions.lock().unwrap().remove(&qid);
+        // Puede haber contestado justo ahora.
+        if let Ok(allow) = rx.try_recv() {
+            return Some(allow);
+        }
+        // Ya no se espera su respuesta: que quite la pregunta.
+        target.send(json!({"type": "permission_expired", "id": qid}));
+        outcome
     }
 }
 
@@ -144,33 +214,33 @@ impl Sink for WsSink {
     }
 
     fn ask(&self, ask: &Ask) -> bool {
-        if self.conn.closed.load(Ordering::SeqCst) || self.conn.cancelled.load(Ordering::SeqCst) {
+        let origin = &self.conn;
+        let cancels = origin.cancels.load(Ordering::SeqCst);
+        let closed = || origin.closed.load(Ordering::SeqCst);
+        // Cancelar es «no». Si quien pidió se va, su turno se para, pero una tarea del PC sigue.
+        let stop = || {
+            if self.task {
+                !closed() && origin.cancels.load(Ordering::SeqCst) != cancels
+            } else {
+                origin.stopped()
+            }
+        };
+        if self.task && !closed() && origin.busy.load(Ordering::SeqCst) && origin.stopped() {
             return false;
         }
-        let qid = self.conn.id("q");
-        let (tx, rx) = channel();
-        self.conn
-            .permissions
-            .lock()
-            .unwrap()
-            .insert(qid.clone(), tx);
-        let mut request = json!({"type": "permission_request", "id": qid, "prompt": self.prompt, "question": ask.question,
-            "detail": ask.detail, "tool": ask.call.tool, "timeout": self.conn.confirm.as_secs()});
-        // Si es de un conector, también los datos sueltos: el móvil lo enseña como tarjeta
-        // («Enviar correo · Para · Asunto…») en vez del JSON recortado.
-        if ask.call.tool == crate::policy::CONNECTOR_TOOL {
-            let i = &ask.call.input;
-            request["connector"] = json!({"name": i["connector"], "title": i["title"], "tool": i["tool"],
-                "toolTitle": i["toolTitle"], "arguments": i["arguments"], "destructive": i["destructive"]});
+        let deadline = Instant::now() + origin.confirm;
+        while !stop() && Instant::now() < deadline {
+            // Donde esté hablando el usuario; si nadie puede enseñarla, se espera a que alguien vuelva.
+            match origin.clients.target(origin) {
+                Some(target) => {
+                    if let Some(allow) = self.ask_on(&target, ask, deadline, &stop) {
+                        return allow;
+                    }
+                }
+                None => std::thread::sleep(ASK_POLL),
+            }
         }
-        self.conn.send(request);
-        let allow = rx.recv_timeout(self.conn.confirm).unwrap_or(false);
-        if self.conn.permissions.lock().unwrap().remove(&qid).is_some() {
-            // Sin respuesta a tiempo: es «no», y se le dice al móvil para que quite la pregunta.
-            self.conn
-                .send(json!({"type": "permission_expired", "id": qid}));
-        }
-        allow
+        false
     }
 
     fn connector_result(&self, result: &Value) {
@@ -220,6 +290,7 @@ impl Sink for WsSink {
                             conn: self.conn.clone(),
                             prompt: self.prompt.clone(),
                             first: AtomicBool::new(false),
+                            task: tool == "ask",
                         });
                         if tool == "ask" {
                             let wait = wait_seconds(arguments, super::nodes::ASK_WAIT);
@@ -498,6 +569,10 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
             super::device::default_tools()
         },
         confirm: Duration::from_secs(server.agent.cfg.confirm_seconds),
+        device: format!("{}:{device}", hello["client"].as_str().unwrap_or("mobile")),
+        background: hello["background_permissions"] == true,
+        clients: server.clients.clone(),
+        cancels: AtomicU64::new(0),
         pid: AtomicI32::new(0),
         cancelled: AtomicBool::new(false),
         busy: AtomicBool::new(false),
@@ -524,6 +599,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         ready["features"] = json!(["nodes", "generate"]);
     }
     conn.send(ready);
+    server.clients.add(&conn);
     let session = Arc::new(Mutex::new(session));
 
     // 3. Mensajes.
@@ -553,6 +629,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                         continue;
                     }
                     conn.cancelled.store(false, Ordering::SeqCst);
+                    conn.clients.touch(&conn.device);
                     let (conn, session) = (conn.clone(), session.clone());
                     let prompt_id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
                     // Acuse idempotente: el cliente puede reconciliar su burbuja
@@ -571,7 +648,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                                 }
                             }
                         });
-                        let sink: Arc<dyn Sink> = Arc::new(WsSink { conn: conn.clone(), prompt: prompt_id.clone(), first: AtomicBool::new(true) });
+                        let sink: Arc<dyn Sink> = Arc::new(WsSink { conn: conn.clone(), prompt: prompt_id.clone(), first: AtomicBool::new(true), task: false });
                         let mut session = session.lock().unwrap();
                         let result = server.agent.prompt(&mut session, &text, sink.clone(), &conn.pid, &conn.cancelled);
                         // Si no ha podido ningún modelo del servidor: el modelo local del que pide o el de un nodo.
@@ -610,6 +687,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         }
         // El móvil se ha ido: no se deja nada trabajando ni esperando.
         conn.closed.store(true, Ordering::SeqCst);
+        server.clients.remove(&conn);
         conn.cancel();
     });
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -626,6 +704,16 @@ mod tests {
 
     /// Una conexión con el otro extremo del socket para leer lo que se le manda al móvil.
     fn pair(confirm: u64) -> (Arc<Conn>, ws::Reader<TcpStream>) {
+        client(confirm, "mobile:Pixel", false, &Arc::default())
+    }
+
+    /// Como [`pair`], con su dispositivo y entre los clientes de `clients`.
+    fn client(
+        confirm: u64,
+        device: &str,
+        background: bool,
+        clients: &Arc<super::super::clients::Clients>,
+    ) -> (Arc<Conn>, ws::Reader<TcpStream>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (server, _) = l.accept().unwrap();
@@ -637,6 +725,10 @@ mod tests {
             permissions: Mutex::default(),
             device_tools: super::super::device::default_tools(),
             confirm: Duration::from_secs(confirm),
+            device: device.into(),
+            background,
+            clients: clients.clone(),
+            cancels: AtomicU64::new(0),
             pid: AtomicI32::new(0),
             cancelled: AtomicBool::new(false),
             busy: AtomicBool::new(true),
@@ -662,6 +754,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            task: false,
         });
         let gate = Arc::new(Gate::new(Path::new("/tmp"), sink, false));
         let call = Call {
@@ -705,6 +798,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            task: false,
         };
         let ask = Ask {
             question: "¿Borrar?".into(),
@@ -722,6 +816,97 @@ mod tests {
         assert!(!sink.ask(&ask));
     }
 
+    fn ask_in_thread(conn: &Arc<Conn>, task: bool) -> std::thread::JoinHandle<bool> {
+        let sink = WsSink {
+            conn: conn.clone(),
+            prompt: "p1".into(),
+            first: AtomicBool::new(false),
+            task,
+        };
+        let ask = Ask {
+            question: "¿Borrar?".into(),
+            detail: String::new(),
+            call: Call {
+                tool: "Bash".into(),
+                input: json!({}),
+            },
+        };
+        std::thread::spawn(move || sink.ask(&ask))
+    }
+
+    fn reply(conn: &Conn, q: &Value, allow: bool) {
+        assert_eq!(q["type"], "permission_request", "{q}");
+        deliver(
+            conn,
+            &json!({"type": "permission_reply", "id": q["id"], "allow": allow}),
+        );
+    }
+
+    #[test]
+    fn se_pregunta_en_el_dispositivo_desde_el_que_habla_el_usuario() {
+        let clients = Arc::default();
+        let (pc, mut pc_screen) = client(30, "desktop:Escritorio", false, &clients);
+        let (phone, mut phone_screen) = client(30, "mobile:Pixel", true, &clients);
+        clients.add(&pc);
+        clients.add(&phone);
+        phone.busy.store(false, Ordering::SeqCst);
+        // Habla desde el PC: en el PC, aunque el móvil esté conectado.
+        clients.touch(&pc.device);
+        let waiting = ask_in_thread(&pc, false);
+        let q = next_json(&mut pc_screen);
+        assert_eq!(q["prompt"], "p1");
+        reply(&pc, &q, true);
+        assert!(waiting.join().unwrap());
+        // Pasa a hablar desde el móvil: lo que encargó el PC se pregunta en el móvil.
+        clients.touch(&phone.device);
+        let waiting = ask_in_thread(&pc, true);
+        let q = next_json(&mut phone_screen);
+        assert!(q.get("prompt").is_none(), "{q}");
+        assert_eq!(q["timeout"], 30);
+        reply(&phone, &q, true);
+        assert!(waiting.join().unwrap());
+        // Sin turno en marcha, un cliente que no enseña preguntas sueltas no cuenta.
+        clients.touch(&pc.device);
+        pc.busy.store(false, Ordering::SeqCst);
+        let waiting = ask_in_thread(&pc, true);
+        let q = next_json(&mut phone_screen);
+        reply(&phone, &q, false);
+        assert!(!waiting.join().unwrap());
+    }
+
+    #[test]
+    fn si_el_movil_se_desconecta_se_vuelve_a_preguntar_al_reconectar() {
+        let clients = Arc::default();
+        let (old, mut old_screen) = client(30, "mobile:Pixel", true, &clients);
+        clients.add(&old);
+        clients.touch(&old.device);
+        let waiting = ask_in_thread(&old, true);
+        assert_eq!(next_json(&mut old_screen)["type"], "permission_request");
+        // Se corta con la pregunta en pantalla: no es un «no».
+        old.closed.store(true, Ordering::SeqCst);
+        clients.remove(&old);
+        old.cancel();
+        let (new, mut new_screen) = client(30, "mobile:Pixel", true, &clients);
+        clients.add(&new);
+        let q = next_json(&mut new_screen);
+        reply(&new, &q, true);
+        assert!(waiting.join().unwrap());
+        // En cambio, lo que pide el propio turno se deniega si su cliente se ha ido.
+        assert!(!ask_in_thread(&old, false).join().unwrap());
+    }
+
+    #[test]
+    fn cancelar_mientras_se_pregunta_es_no_y_quita_la_pregunta() {
+        for task in [false, true] {
+            let (conn, mut phone) = pair(30);
+            let waiting = ask_in_thread(&conn, task);
+            assert_eq!(next_json(&mut phone)["type"], "permission_request");
+            conn.cancel();
+            assert!(!waiting.join().unwrap());
+            assert_eq!(next_json(&mut phone)["type"], "permission_expired");
+        }
+    }
+
     #[test]
     fn las_herramientas_del_movil_van_y_vuelven() {
         let (conn, mut phone) = pair(30);
@@ -729,6 +914,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            task: false,
         });
         let s = sink.clone();
         let waiting = std::thread::spawn(move || {

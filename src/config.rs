@@ -4,7 +4,7 @@
 //! # Modelos por prioridad: «programa:modelo». Se usa el primero que no haya llegado a su límite.
 //! models = ["claude:opus", "codex", "antigravity:gemini-4-hydrogen-medium", "opencode:opencode/deepseek-v4.1-flash-free"]
 //! cooldown_minutes = 30   # cuánto se deja sin probar un modelo agotado
-//! confirm_seconds = 55    # plazo para responder a una confirmación (después es «no»)
+//! confirm_seconds = 180   # plazo para responder a una confirmación (después es «no»)
 //! system_prompt = ""      # instrucciones de sistema por defecto (un cliente ACP puede mandar las suyas)
 //! permissions = "ask"     # ask: lo que toque preguntar se pregunta; deny: se deniega sin preguntar
 //!
@@ -42,7 +42,7 @@ impl Default for Config {
         Config {
             models: vec!["claude".into()],
             cooldown_minutes: 30.0,
-            confirm_seconds: 55,
+            confirm_seconds: 180,
             system_prompt: String::new(),
             permissions: "ask".into(),
             gateway: GatewayConfig::default(),
