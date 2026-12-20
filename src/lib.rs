@@ -9,6 +9,7 @@ pub mod engine;
 pub mod fallback;
 pub mod gate;
 pub mod gateway;
+pub mod harness;
 pub mod local;
 pub mod node;
 pub mod policy;

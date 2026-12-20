@@ -38,6 +38,8 @@ pub struct Gate {
     approved_at: Mutex<Option<Instant>>,
     /// Para resúmenes: ninguna herramienta.
     deny_all: bool,
+    /// El arnés del agente (reglas y perfil encima de la política común).
+    harness: crate::harness::Harness,
 }
 
 impl Gate {
@@ -47,7 +49,13 @@ impl Gate {
             sink,
             approved_at: Mutex::new(None),
             deny_all,
+            harness: crate::harness::Harness::default(),
         }
+    }
+
+    pub fn with_harness(mut self, harness: crate::harness::Harness) -> Gate {
+        self.harness = harness;
+        self
     }
 
     /// ¿Se permite? Con el motivo, que algunos programas le pasan al modelo.
@@ -60,7 +68,8 @@ impl Gate {
             .lock()
             .unwrap()
             .is_some_and(|t| t.elapsed() < APPROVAL_WINDOW);
-        match policy::classify(call, &self.scope, recent) {
+        let base = policy::classify(call, &self.scope, recent);
+        match self.harness.adjust(call, &self.scope, base) {
             Decision::Allow => (true, String::new()),
             Decision::Deny(why) => (false, why),
             Decision::Ask {

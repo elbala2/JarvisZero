@@ -15,6 +15,13 @@
 //! models = []             # lista propia de modelos para el móvil (vacía = `models`)
 //! system_prompt = ""      # instrucciones añadidas para el móvil
 //! device_tools = true     # ofrecer al modelo las herramientas del móvil
+//! browser_tools = true    # ofrecer al modelo las del navegador FlameBird, con su arnés
+//!
+//! [harness]               # el arnés: ajusta la política de permisos (ver `harness`)
+//! profile = "estandar"    # estandar | solo_lectura | estricto | autonomo
+//! allow = []              # reglas «Herramienta» o «Herramienta(patrón)» que se permiten
+//! ask = []                # que se preguntan siempre
+//! deny = []               # que se deniegan
 //!
 //! [local]                 # modelo local bajo demanda (modelo «local» de la lista)
 //! backend = "auto"        # auto | llama-server | ollama | openai
@@ -35,6 +42,8 @@ pub struct Config {
     pub permissions: String,
     pub gateway: GatewayConfig,
     pub local: LocalConfig,
+    /// El arnés: reglas y perfil encima de la política común.
+    pub harness: crate::harness::Harness,
 }
 
 impl Default for Config {
@@ -47,6 +56,7 @@ impl Default for Config {
             permissions: "ask".into(),
             gateway: GatewayConfig::default(),
             local: LocalConfig::default(),
+            harness: crate::harness::Harness::default(),
         }
     }
 }
@@ -61,6 +71,8 @@ pub struct GatewayConfig {
     pub system_prompt: String,
     /// Ofrecer al modelo las herramientas del móvil (`movil__…`).
     pub device_tools: bool,
+    /// Ofrecer al modelo las herramientas del navegador FlameBird (`navegador__…`), con su arnés.
+    pub browser_tools: bool,
 }
 
 impl Default for GatewayConfig {
@@ -72,6 +84,7 @@ impl Default for GatewayConfig {
             models: Vec::new(),
             system_prompt: String::new(),
             device_tools: true,
+            browser_tools: true,
         }
     }
 }
@@ -189,6 +202,12 @@ pub fn parse(text: &str) -> Config {
         if let Some(v) = g.get("device_tools").and_then(|v| v.as_bool()) {
             gw.device_tools = v;
         }
+        if let Some(v) = g.get("browser_tools").and_then(|v| v.as_bool()) {
+            gw.browser_tools = v;
+        }
+    }
+    if let Some(h) = table.get("harness").and_then(|v| v.as_table()) {
+        cfg.harness = crate::harness::Harness::from_table(h);
     }
     if let Some(l) = table.get("local").and_then(|v| v.as_table()) {
         let lc = &mut cfg.local;

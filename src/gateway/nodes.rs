@@ -599,6 +599,7 @@ pub fn valid_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && name != crate::connectors::bridge::DEVICE
+        && name != super::browser::NS
         && !name.contains("__")
 }
 
@@ -679,6 +680,7 @@ mod tests {
         assert!(valid_name("pc") && valid_name("portatil-2"));
         assert!(
             !valid_name("movil")
+                && !valid_name("navegador")
                 && !valid_name("PC")
                 && !valid_name("")
                 && !valid_name("a__b")

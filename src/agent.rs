@@ -325,7 +325,10 @@ impl Agent {
                         .filter(|_| session.current.as_deref() == Some(key.as_str()))
                 };
                 let attempt = Arc::new(Attempt::new(sink.clone(), true));
-                let gate = Arc::new(Gate::new(&session.cwd, attempt.clone(), false));
+                let gate = Arc::new(
+                    Gate::new(&session.cwd, attempt.clone(), false)
+                        .with_harness(self.cfg.harness.clone()),
+                );
                 let turn = Turn {
                     candidate: &candidate,
                     workspace: &session.cwd,

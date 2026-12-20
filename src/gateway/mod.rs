@@ -13,6 +13,7 @@
 //! Las acciones peligrosas que pida el modelo pasan por la misma puerta y política que el resto
 //! ([`crate::gate`]); si hay que preguntar, se pregunta al móvil (`permission_request`).
 
+pub mod browser;
 pub mod clients;
 pub mod device;
 #[cfg(test)]
@@ -98,7 +99,15 @@ impl Server {
     /// Como [`Self::system_prompt`], pero `desktop` = le habla el Jarvis del ordenador (`hello.client = "desktop"`):
     /// no hay herramientas del móvil y lo del PC se hace por su nodo.
     pub fn system_prompt_for(&self, device: &str, desktop: bool) -> String {
-        let note = if desktop {
+        self.system_prompt_for_client(device, if desktop { "desktop" } else { "mobile" })
+    }
+
+    /// Como [`Self::system_prompt_for`], según el cliente: `desktop`, `browser` (el navegador FlameBird) o el móvil.
+    pub fn system_prompt_for_client(&self, device: &str, client: &str) -> String {
+        let desktop = client == "desktop";
+        let note = if client == "browser" {
+            browser::system_note(device)
+        } else if desktop {
             format!(
                 "El usuario te habla desde el Jarvis de su ordenador ({device}), a menudo por voz: responde en español de \
 España, breve y natural; tu respuesta se lee en voz alta y se ve en un chat con markdown. Lo que haya que hacer EN su \

@@ -47,6 +47,8 @@ pub struct Conn {
     local_model: Option<String>,
     /// Origen autenticado de la sesión: las acciones implícitas van a este equipo.
     desktop: bool,
+    /// Habla el navegador FlameBird: sus herramientas son `navegador__…` y pasan por su arnés.
+    browser: bool,
     gens: Mutex<HashMap<String, Sender<Result<String, String>>>>,
 }
 
@@ -164,6 +166,10 @@ impl WsSink {
             request["connector"] = json!({"name": i["connector"], "title": i["title"], "tool": i["tool"],
                 "toolTitle": i["toolTitle"], "arguments": i["arguments"], "destructive": i["destructive"]});
         }
+        // Del navegador, también los argumentos: FlameBird pregunta con lo que hay en la página.
+        if ask.call.tool.starts_with(&format!("{}__", super::browser::NS)) {
+            request["arguments"] = ask.call.input.clone();
+        }
         target.send(request);
         let outcome = loop {
             match rx.recv_timeout(ASK_POLL.min(left())) {
@@ -262,6 +268,9 @@ impl Sink for WsSink {
     }
 
     fn device_call(&self, name: &str, arguments: &Value) -> Value {
+        if let Some(tool) = name.strip_prefix(super::browser::NS).and_then(|t| t.strip_prefix("__")) {
+            return self.browser_call(tool, arguments);
+        }
         // `<nodo>__<herramienta>`: destino explícito, solo por el flujo de nodos existente.
         if let Some((ns, tool)) = name.split_once("__") {
             let conn = self.conn.clone();
@@ -377,6 +386,67 @@ impl Sink for WsSink {
         note["tarea"] = task.into();
         self.conn.send(note);
         !self.conn.closed.load(Ordering::SeqCst)
+    }
+}
+
+impl WsSink {
+    /// Una herramienta del navegador: el arnés del servidor decide, se pregunta al usuario si toca y
+    /// solo entonces va al navegador, que vuelve a mirar la página antes de hacerlo.
+    fn browser_call(&self, tool: &str, arguments: &Value) -> Value {
+        use super::browser::{Verdict, audit, judge};
+        let fail = |error: &str, detail: String| json!({"error": error, "destino": super::browser::NS, "detail": detail});
+        if !self.conn.browser || !self.conn.device_tools.iter().any(|t| t["name"] == tool) {
+            return fail("capacidad_no_disponible", "no hay un navegador FlameBird conectado con esa herramienta".into());
+        }
+        let verdict = judge(tool, arguments);
+        let decision = match &verdict {
+            Verdict::Allow => "permitida",
+            Verdict::Ask { .. } => "preguntada",
+            Verdict::Deny(_) => "denegada",
+        };
+        eprintln!(
+            "jarvis-zero gateway: destino=navegador {} arnés={decision} petición={}",
+            audit(tool, arguments),
+            prompt_id(&self.prompt)
+        );
+        match verdict {
+            Verdict::Deny(why) => {
+                return fail("denegado", format!("No permitido por seguridad: {why}. No lo intentes de otra forma; explícaselo al usuario."));
+            }
+            Verdict::Ask { question, detail } => {
+                let ask = crate::gate::Ask {
+                    question,
+                    detail,
+                    call: crate::policy::Call {
+                        tool: format!("{}__{tool}", super::browser::NS),
+                        input: arguments.clone(),
+                    },
+                };
+                if !self.ask(&ask) {
+                    return fail("denegado", "El usuario NO lo ha permitido. No lo intentes de otra forma.".into());
+                }
+            }
+            Verdict::Allow => {}
+        }
+        if self.conn.closed.load(Ordering::SeqCst) {
+            return fail("sin_conexion", "el navegador se ha desconectado; no se ha hecho nada".into());
+        }
+        if self.conn.cancelled.load(Ordering::SeqCst) {
+            return fail("cancelado", "el usuario ha cancelado la orden".into());
+        }
+        let cid = self.conn.id("c");
+        let (tx, rx) = channel();
+        self.conn.tools.lock().unwrap().insert(cid.clone(), tx);
+        self.conn.send(json!({"type": "tool_call", "id": cid, "prompt": self.prompt, "name": tool, "args": arguments}));
+        let result = super::nodes::wait(&rx, Duration::from_secs(super::DEVICE_TIMEOUT_SECONDS), &|| self.conn.stopped());
+        self.conn.tools.lock().unwrap().remove(&cid);
+        result.unwrap_or_else(|_| {
+            if self.conn.closed.load(Ordering::SeqCst) {
+                fail("sin_conexion", "el navegador se ha desconectado antes de contestar".into())
+            } else {
+                fail("sin_respuesta", format!("el navegador no ha contestado en {} s", super::DEVICE_TIMEOUT_SECONDS))
+            }
+        })
     }
 }
 
@@ -524,6 +594,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         return super::nodes::serve(stream, reader, &server.nodes, &hello);
     }
     let desktop = hello["client"] == "desktop";
+    let browser = hello["client"] == "browser";
     let device = hello["device"]
         .as_str()
         .unwrap_or("móvil")
@@ -539,7 +610,10 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         .unwrap_or_else(|| Session::new(server.workspace.clone()));
     // El origen es propio de la conexión autenticada: no se hereda de una sesión
     // anterior del otro dispositivo.
-    session.system = server.system_prompt_for(&device, desktop);
+    session.system = server.system_prompt_for_client(
+        &device,
+        if browser { "browser" } else if desktop { "desktop" } else { "mobile" },
+    );
     let asked: Vec<String> = hello["models"]
         .as_array()
         .into_iter()
@@ -561,7 +635,13 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         next: AtomicU64::new(1),
         tools: Mutex::default(),
         permissions: Mutex::default(),
-        device_tools: if desktop || !server.agent.cfg.gateway.device_tools {
+        device_tools: if browser {
+            if server.agent.cfg.gateway.browser_tools {
+                super::browser::tools(&hello["tools"])
+            } else {
+                Vec::new()
+            }
+        } else if desktop || !server.agent.cfg.gateway.device_tools {
             Vec::new()
         } else if hello.get("tools").is_some() {
             super::device::from_hello(&hello["tools"])
@@ -582,6 +662,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
             .filter(|n| protocol >= 2 && !n.trim().is_empty())
             .map(String::from),
         desktop,
+        browser,
         gens: Mutex::default(),
     });
     eprintln!("jarvis-zero gateway: conectado {device} ({})", session.id);
@@ -735,6 +816,7 @@ mod tests {
             nodes: Arc::default(),
             local_model: None,
             desktop: false,
+            browser: false,
             gens: Mutex::default(),
         });
         (conn, ws::Reader::new(client, false))
