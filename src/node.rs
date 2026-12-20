@@ -417,6 +417,27 @@ struct Running {
     cancelled: Arc<AtomicBool>,
     /// La etapa que se cuenta en la señal de actividad.
     stage: Arc<Mutex<String>>,
+    /// El principio de lo que se ha pedido y desde cuándo (segundos Unix), para el aviso local.
+    task: String,
+    since: f64,
+}
+
+/// Archivo con las tareas que otro dispositivo (el móvil, vía el servidor) está haciendo en este PC
+/// ahora mismo. Lo lee la interfaz de Jarvis para avisar de que el PC se está usando desde fuera; si
+/// no hay ninguna, no existe.
+pub fn remote_use_path() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("jarvis-zero-remoto-prueba-{}.json", std::process::id()));
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(dir).join("jarvis-zero-remoto.json")
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// La etapa de una tarea recién llegada.
@@ -442,6 +463,8 @@ pub struct Work {
 
 impl Work {
     pub fn new(cfg: Config) -> Arc<Work> {
+        // Lo que quedase de una ejecución anterior ya no está en marcha.
+        let _ = std::fs::remove_file(remote_use_path());
         Arc::new(Work {
             out: Mutex::default(),
             cfg,
@@ -463,6 +486,10 @@ impl Work {
 
     /// La señal de actividad: un `ping` y la etapa de cada tarea en marcha.
     fn heartbeat(&self) -> bool {
+        // El aviso local se refresca aunque no haya conexión: la interfaz descarta uno sin refrescar.
+        if !self.running.lock().unwrap().is_empty() {
+            self.publish();
+        }
         if !self.send(json!({"type": "ping"})) {
             return false;
         }
@@ -477,6 +504,23 @@ impl Work {
             self.send(json!({"type": "progress", "call": id, "stage": stage}));
         }
         true
+    }
+
+    /// Escribe (o borra) el aviso local de las tareas en marcha.
+    fn publish(&self) {
+        let tasks: Vec<Value> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, r)| json!({"id": id, "tarea": r.task, "etapa": *r.stage.lock().unwrap(), "desde": r.since}))
+            .collect();
+        let path = remote_use_path();
+        if tasks.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            let _ = write_private(&path, &json!({"tareas": tasks, "t": unix_now()}).to_string());
+        }
     }
 
     /// Tras reconectar: los resultados que quizá no llegaron (el servidor ignora los repetidos).
@@ -514,6 +558,7 @@ impl NodeSink {
         if changed {
             self.work
                 .send(json!({"type": "progress", "call": self.call, "stage": stage}));
+            self.work.publish();
         }
     }
 }
@@ -665,8 +710,11 @@ fn handle(work: &Arc<Work>, msg: Value) {
                         pid: pid.clone(),
                         cancelled: cancelled.clone(),
                         stage: stage.clone(),
+                        task: msg["args"]["prompt"].as_str().unwrap_or("").trim().chars().take(120).collect(),
+                        since: unix_now(),
                     },
                 );
+                work.publish();
             } else {
                 work.calls
                     .lock()
@@ -686,6 +734,7 @@ fn handle(work: &Arc<Work>, msg: Value) {
                         .unwrap()
                         .insert(id.clone(), (Instant::now(), reply.clone()));
                     work.running.lock().unwrap().remove(&id);
+                    work.publish();
                     eprintln!("jarvis-zero node: tarea {id} terminada");
                 } else {
                     work.calls.lock().unwrap().remove(&id);
@@ -1084,14 +1133,22 @@ mod tests {
         *work.out.lock().unwrap() = Some(tx);
         work.running.lock().unwrap().insert("a|t1".into(), Running {
             pid: Arc::default(), cancelled: Arc::default(), stage: Arc::new(Mutex::new("Compilando…".into())),
+            task: "compila Jarvis".into(), since: 1.0,
         });
         assert!(work.heartbeat());
+        // Mientras dura, la interfaz del PC puede avisar de que se está usando desde fuera.
+        let aviso: Value = serde_json::from_str(&std::fs::read_to_string(remote_use_path()).unwrap()).unwrap();
+        assert_eq!(aviso["tareas"][0]["etapa"], "Compilando…");
+        assert_eq!(aviso["tareas"][0]["tarea"], "compila Jarvis");
         // Un ping y una etapa (tramas enmascaradas: se comprueba que salen dos).
         assert_eq!(rx.try_iter().count(), 2);
         // Un `ask` repetido con el mismo id no se vuelve a lanzar.
         handle(&work, json!({"type": "tool_call", "id": "a|t1", "name": "ask", "args": {"prompt": "x"}}));
         assert_eq!(work.running.lock().unwrap().len(), 1);
         assert_eq!(rx.try_iter().count(), 0);
+        work.running.lock().unwrap().clear();
+        work.publish();
+        assert!(!remote_use_path().exists());
     }
 
     #[test]
