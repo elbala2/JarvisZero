@@ -107,6 +107,8 @@ pub struct WsSink {
     conn: Arc<Conn>,
     prompt: String,
     first: AtomicBool,
+    /// Proveedores sin sesión con los que se ha topado este turno (van también en el `error` final).
+    auth: Mutex<Vec<Value>>,
     /// Recibe las preguntas de una tarea encargada a un nodo, que sigue aunque el turno acabe o la
     /// conexión se corte.
     task: bool,
@@ -249,6 +251,15 @@ impl Sink for WsSink {
         false
     }
 
+    fn auth_required(&self, engine: &str, name: &str, message: &str) {
+        let v = json!({"provider": engine, "name": name, "message": message});
+        self.auth.lock().unwrap().push(v.clone());
+        let mut note = v;
+        note["type"] = "auth_required".into();
+        note["id"] = self.prompt.clone().into();
+        self.conn.send(note);
+    }
+
     fn connector_result(&self, result: &Value) {
         let mut v = result.clone();
         v["type"] = "connector_result".into();
@@ -258,7 +269,9 @@ impl Sink for WsSink {
 
     fn device_tools(&self) -> Vec<Value> {
         if self.conn.desktop {
-            self.conn.nodes.tools()
+            let mut tools = self.conn.nodes.tools();
+            tools.extend(self.conn.device_tools.clone());
+            tools
         } else {
             let mut tools = self.conn.device_tools.clone();
             // Un nodo solo es destino explícito (p. ej. `pc__ask`); nunca es fallback.
@@ -270,6 +283,13 @@ impl Sink for WsSink {
     fn device_call(&self, name: &str, arguments: &Value) -> Value {
         if let Some(tool) = name.strip_prefix(super::browser::NS).and_then(|t| t.strip_prefix("__")) {
             return self.browser_call(tool, arguments);
+        }
+        // El escritorio ofrece sus herramientas por esta misma conexión, como el móvil.
+        if self.conn.desktop
+            && let Some(tool) = name.strip_prefix(super::DESKTOP_NS).and_then(|t| t.strip_prefix("__"))
+            && self.conn.device_tools.iter().any(|t| t["name"] == tool)
+        {
+            return self.desktop_call(tool, arguments);
         }
         // `<nodo>__<herramienta>`: destino explícito, solo por el flujo de nodos existente.
         if let Some((ns, tool)) = name.split_once("__") {
@@ -299,6 +319,7 @@ impl Sink for WsSink {
                             conn: self.conn.clone(),
                             prompt: self.prompt.clone(),
                             first: AtomicBool::new(false),
+                            auth: Mutex::default(),
                             task: tool == "ask",
                         });
                         if tool == "ask" {
@@ -390,6 +411,32 @@ impl Sink for WsSink {
 }
 
 impl WsSink {
+    /// Una herramienta del propio Jarvis de escritorio que pide (hace la tarea con su JarvisZero local,
+    /// sus permisos y su pantalla). Una tarea larga la devuelve él como «en_curso» con su id.
+    fn desktop_call(&self, tool: &str, arguments: &Value) -> Value {
+        let gone = || json!({"error": "sin_conexion", "estado": "sin_conexion", "destino": super::DESKTOP_NS,
+            "detail": "el ordenador se ha desconectado; no se sabe si lo ha hecho"});
+        if self.conn.closed.load(Ordering::SeqCst) {
+            return gone();
+        }
+        if self.conn.cancelled.load(Ordering::SeqCst) {
+            return json!({"error": "cancelado", "destino": super::DESKTOP_NS, "detail": "el usuario ha cancelado la orden"});
+        }
+        let cid = self.conn.id("c");
+        let (tx, rx) = channel();
+        self.conn.tools.lock().unwrap().insert(cid.clone(), tx);
+        self.conn.send(json!({"type": "tool_call", "id": cid, "prompt": self.prompt, "name": tool, "args": arguments}));
+        let result = super::nodes::wait(&rx, Duration::from_secs(super::DEVICE_TIMEOUT_SECONDS), &|| self.conn.stopped());
+        self.conn.tools.lock().unwrap().remove(&cid);
+        result.unwrap_or_else(|_| {
+            if self.conn.closed.load(Ordering::SeqCst) {
+                gone()
+            } else {
+                json!({"error": "sin_respuesta", "destino": super::DESKTOP_NS, "detail": "el ordenador no ha contestado a tiempo; no lo repitas sin preguntárselo al usuario"})
+            }
+        })
+    }
+
     /// Una herramienta del navegador: el arnés del servidor decide, se pregunta al usuario si toca y
     /// solo entonces va al navegador, que vuelve a mirar la página antes de hacerlo.
     fn browser_call(&self, tool: &str, arguments: &Value) -> Value {
@@ -628,7 +675,10 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
     } else {
         session.models.clone()
     };
-    session.save();
+    // Una conexión sin hablar no deja nada en disco: la sesión se guarda con su primer mensaje.
+    if !session.transcript.is_empty() {
+        session.save();
+    }
     let conn = Arc::new(Conn {
         out: Mutex::new(out),
         closed: AtomicBool::new(false),
@@ -641,7 +691,19 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
             } else {
                 Vec::new()
             }
-        } else if desktop || !server.agent.cfg.gateway.device_tools {
+        } else if desktop {
+            // Un escritorio que no declara herramientas (o el enlace de un orquestador) no ofrece ninguna.
+            hello["tools"]
+                .is_array()
+                .then(|| super::device::from_hello(&hello["tools"]))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|mut t| {
+                    t["_ns"] = super::DESKTOP_NS.into();
+                    t
+                })
+                .collect()
+        } else if !server.agent.cfg.gateway.device_tools {
             Vec::new()
         } else if hello.get("tools").is_some() {
             super::device::from_hello(&hello["tools"])
@@ -667,7 +729,9 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
     });
     eprintln!("jarvis-zero gateway: conectado {device} ({})", session.id);
     let ready_tools = if desktop {
-        conn.nodes.tools()
+        let mut tools = conn.nodes.tools();
+        tools.extend(conn.device_tools.clone());
+        tools
     } else {
         conn.device_tools.clone()
     };
@@ -677,7 +741,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
         "models": session.models, "tools": ready_tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>()});
     if protocol >= 2 {
         ready["nodes"] = json!(server.nodes.names());
-        ready["features"] = json!(["nodes", "generate"]);
+        ready["features"] = json!(["nodes", "generate", "record", "auth"]);
     }
     conn.send(ready);
     server.clients.add(&conn);
@@ -722,14 +786,18 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                         let heartbeat_stop = Arc::new(AtomicBool::new(false));
                         let heartbeat_stop_thread = heartbeat_stop.clone();
                         let heartbeat = std::thread::spawn(move || {
+                            // Se mira a menudo si hay que acabar: el «done» espera a este hilo.
+                            let mut last = std::time::Instant::now();
                             while !heartbeat_stop_thread.load(Ordering::SeqCst) && !heartbeat_conn.stopped() {
-                                std::thread::sleep(Duration::from_secs(5));
-                                if !heartbeat_stop_thread.load(Ordering::SeqCst) && !heartbeat_conn.stopped() {
+                                std::thread::sleep(Duration::from_millis(50));
+                                if last.elapsed() >= Duration::from_secs(5) {
+                                    last = std::time::Instant::now();
                                     heartbeat_conn.send(json!({"type":"heartbeat", "id":heartbeat_id}));
                                 }
                             }
                         });
-                        let sink: Arc<dyn Sink> = Arc::new(WsSink { conn: conn.clone(), prompt: prompt_id.clone(), first: AtomicBool::new(true), task: false });
+                        let ws_sink = Arc::new(WsSink { conn: conn.clone(), prompt: prompt_id.clone(), first: AtomicBool::new(true), auth: Mutex::default(), task: false });
+                        let sink: Arc<dyn Sink> = ws_sink.clone();
                         let mut session = session.lock().unwrap();
                         let result = server.agent.prompt(&mut session, &text, sink.clone(), &conn.pid, &conn.cancelled);
                         // Si no ha podido ningún modelo del servidor: el modelo local del que pide o el de un nodo.
@@ -744,7 +812,14 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                             _ if conn.cancelled.load(Ordering::SeqCst) => conn.send(json!({"type": "done", "id": prompt_id, "cancelled": true, "brain": session.current})),
                             Err(_) if fallback.is_some() => conn.send(json!({"type": "done", "id": prompt_id, "brain": session.current, "effective_model": session.current, "requested_models": session.models, "fallback": fallback})),
                             Ok(()) => conn.send(json!({"type": "done", "id": prompt_id, "brain": session.current, "effective_model": session.current, "requested_models": session.models})),
-                            Err(e) => conn.send(json!({"type": "error", "id": prompt_id, "message": e, "limit": crate::fallback::is_limit(&e)})),
+                            Err(e) => {
+                                let mut v = json!({"type": "error", "id": prompt_id, "message": e, "limit": crate::fallback::is_limit(&e)});
+                                let auth = std::mem::take(&mut *ws_sink.auth.lock().unwrap());
+                                if !auth.is_empty() {
+                                    v["auth"] = json!(auth);
+                                }
+                                conn.send(v)
+                            }
                         }
                     });
                 }
@@ -757,6 +832,24 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                     v["type"] = "task".into();
                     v["id"] = id.clone();
                     conn.send(v);
+                }
+                // Un turno que ha respondido el dispositivo solo: se apunta en la conversación sin
+                // ejecutar nada. Espera su vez en otro hilo para no parar la lectura.
+                "record" => {
+                    let field = |k: &str| msg[k].as_str().unwrap_or("").trim().to_string();
+                    let (user, assistant, model) = (field("user"), field("assistant"), field("model"));
+                    let rid = msg["id"].as_str().unwrap_or("").to_string();
+                    if rid.is_empty() || user.is_empty() || assistant.is_empty() {
+                        conn.send(json!({"type": "error", "id": id, "message": "«record» necesita id, user y assistant"}));
+                        continue;
+                    }
+                    let (conn, session) = (conn.clone(), session.clone());
+                    scope.spawn(move || {
+                        let mut session = session.lock().unwrap();
+                        let model = if model.is_empty() { "local" } else { &model };
+                        let new = session.record(&rid, &user, &assistant, model);
+                        conn.send(json!({"type": "recorded", "id": rid, "session": session.id, "duplicate": !new}));
+                    });
                 }
                 "cancel" => {
                     if conn.busy.load(Ordering::SeqCst) {
@@ -836,6 +929,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            auth: Mutex::default(),
             task: false,
         });
         let gate = Arc::new(Gate::new(Path::new("/tmp"), sink, false));
@@ -880,6 +974,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            auth: Mutex::default(),
             task: false,
         };
         let ask = Ask {
@@ -903,6 +998,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(false),
+            auth: Mutex::default(),
             task,
         };
         let ask = Ask {
@@ -996,6 +1092,7 @@ mod tests {
             conn: conn.clone(),
             prompt: "p1".into(),
             first: AtomicBool::new(true),
+            auth: Mutex::default(),
             task: false,
         });
         let s = sink.clone();

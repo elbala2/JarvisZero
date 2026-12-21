@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 pub const DENIED_REPLY: &str = "No lo he hecho: no se ha permitido la acción.";
 const TRANSCRIPT_MAX: usize = 80;
+const RECORDED_MAX: usize = 200;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
@@ -29,6 +30,8 @@ pub struct Session {
     pub backend_session: Option<String>,
     /// (quién, texto): «usuario», «asistente» o «sistema».
     pub transcript: Vec<(String, String)>,
+    /// Identificadores de los turnos que un dispositivo respondió solo y ya están apuntados aquí.
+    pub recorded: Vec<String>,
 }
 
 fn sessions_dir() -> PathBuf {
@@ -73,6 +76,7 @@ impl Session {
             id: id.into(),
             cwd: PathBuf::from(v["cwd"].as_str()?),
             models: strings("models"),
+            recorded: strings("recorded"),
             system: v["system"].as_str().unwrap_or("").into(),
             current: v["current"].as_str().map(String::from),
             backend_session: v["backend_session"].as_str().map(String::from),
@@ -89,7 +93,7 @@ impl Session {
         let dir = sessions_dir();
         let _ = std::fs::create_dir_all(&dir);
         let v = json!({"cwd": self.cwd, "models": self.models, "system": self.system, "current": self.current,
-            "backend_session": self.backend_session, "transcript": self.transcript});
+            "backend_session": self.backend_session, "transcript": self.transcript, "recorded": self.recorded});
         let tmp = dir.join(format!("{}.json.tmp", self.id));
         if std::fs::write(&tmp, v.to_string()).is_ok() {
             let _ = std::fs::rename(tmp, dir.join(format!("{}.json", self.id)));
@@ -100,6 +104,25 @@ impl Session {
         self.transcript.push((who.into(), text.into()));
         let excess = self.transcript.len().saturating_sub(TRANSCRIPT_MAX);
         self.transcript.drain(..excess);
+    }
+
+    /// Apunta un turno que ha respondido un dispositivo con su propio modelo. El siguiente modelo del
+    /// servidor lo verá en su resumen. `false` si ese turno ya estaba (un reenvío).
+    pub fn record(&mut self, id: &str, user: &str, assistant: &str, model: &str) -> bool {
+        if !id.is_empty() && self.recorded.iter().any(|r| r == id) {
+            return false;
+        }
+        self.note("usuario", user);
+        self.note("asistente", assistant);
+        self.current = Some(format!("dispositivo:{model}"));
+        self.backend_session = None;
+        if !id.is_empty() {
+            self.recorded.push(id.into());
+            let excess = self.recorded.len().saturating_sub(RECORDED_MAX);
+            self.recorded.drain(..excess);
+        }
+        self.save();
+        true
     }
 
     fn transcript_text(&self) -> String {
@@ -213,6 +236,16 @@ impl Sink for NoAsk {
     fn connector_result(&self, result: &Value) {
         self.0.connector_result(result)
     }
+
+    fn auth_required(&self, engine: &str, name: &str, message: &str) {
+        self.0.auth_required(engine, name, message)
+    }
+}
+
+fn report_auth(sink: &dyn Sink, candidate: &Candidate, error: &str) {
+    if fallback::is_auth(error) {
+        sink.auth_required(&candidate.engine, &candidate.name(), engine::tail(error, 300).trim_start_matches("auth_required: "));
+    }
 }
 
 pub struct Agent {
@@ -296,6 +329,7 @@ impl Agent {
                     (Some(l), _) => limit = Some(l),
                     (None, Some(e)) if summary.trim().is_empty() => {
                         last_error = e;
+                        report_auth(sink.as_ref(), &candidate, &last_error);
                         // Otro fallo de este programa (no instalado, sin sesión iniciada…): se prueba el siguiente.
                         if let Some(next) = candidates.peek() {
                             sink.emit(Out::Notice(format!(
@@ -354,6 +388,7 @@ impl Agent {
                         }
                         // No ha llegado a hacer nada: otro programa puede atenderlo.
                         last_error = e.clone();
+                        report_auth(sink.as_ref(), &candidate, e);
                         if let Some(next) = candidates.peek() {
                             sink.emit(Out::Notice(format!(
                                 "{} ha fallado ({}). {}",
@@ -366,6 +401,7 @@ impl Agent {
                         return Err(last_error);
                     }
                     if let Some(e) = error {
+                        report_auth(sink.as_ref(), &candidate, &e);
                         sink.emit(Out::Error(e));
                     }
                     fallback::mark_working(&candidate);

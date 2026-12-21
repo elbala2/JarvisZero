@@ -273,6 +273,67 @@ pub fn save_key(id: &str, key: &str) -> Result<(), String> {
     }
 }
 
+/// La orden que inicia sesión en ese proveedor sin terminal: escribe una dirección que se abre en
+/// cualquier navegador y, según el programa, da un código o lo espera por la entrada estándar.
+/// `None`: solo se puede desde una terminal del equipo (OpenCode y Antigravity) o no tiene sesión.
+pub fn remote_login(id: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match id {
+        "claude" => Some(("claude", &["auth", "login"])),
+        "codex" => Some(("codex", &["login", "--device-auth"])),
+        _ => None,
+    }
+}
+
+/// Lo que ha escrito hasta ahora un inicio de sesión de [`remote_login`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoginPrompt {
+    /// Donde el usuario entra con su cuenta.
+    pub url: Option<String>,
+    /// El código que tiene que escribir allí (Codex).
+    pub code: Option<String>,
+    /// La página le da un código que hay que devolver al programa (Claude).
+    pub needs_code: bool,
+}
+
+pub fn parse_login(text: &str) -> LoginPrompt {
+    let mut clean = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Secuencias CSI (colores): hasta su letra final.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    let is_code = |w: &str| {
+        w.split_once('-').is_some_and(|(a, b)| {
+            a.len() == 4
+                && (4..=6).contains(&b.len())
+                && w.chars().all(|c| c == '-' || c.is_ascii_uppercase() || c.is_ascii_digit())
+        })
+    };
+    LoginPrompt {
+        url: clean
+            .split_whitespace()
+            .find(|w| w.starts_with("https://"))
+            .map(String::from),
+        code: clean.split_whitespace().find(|w| is_code(w)).map(String::from),
+        needs_code: clean.contains("Paste code"),
+    }
+}
+
+/// La ruta del programa de un proveedor.
+pub fn program_path(program: &str) -> Option<PathBuf> {
+    binary(program)
+}
+
 const HELP: &str = "Uso: jarvis-zero providers <orden> [--json]
   list               Los proveedores: instalado, con sesión, clave (enmascarada)
   models <id>        Los modelos que se pueden elegir en ese proveedor
@@ -384,6 +445,15 @@ mod tests {
         );
         assert_eq!(super::models("claude-api")[1].0, "opus");
         assert!(super::models("otro").is_empty());
+    }
+
+    #[test]
+    fn lee_lo_que_pide_un_inicio_de_sesion() {
+        let p = super::parse_login("Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1\nPaste code here if prompted > ");
+        assert_eq!((p.url.as_deref(), p.code, p.needs_code), (Some("https://claude.ai/oauth/authorize?x=1"), None, true));
+        let p = super::parse_login("1. Open this link\n   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m\n2. Enter this one-time code \u{1b}[90m(expires in 15 minutes)\u{1b}[0m\n   \u{1b}[94mAB12-CD34E\u{1b}[0m\n");
+        assert_eq!((p.url.as_deref(), p.code.as_deref(), p.needs_code), (Some("https://auth.openai.com/codex/device"), Some("AB12-CD34E"), false));
+        assert!(super::remote_login("opencode").is_none() && super::remote_login("claude-api").is_none());
     }
 
     #[test]

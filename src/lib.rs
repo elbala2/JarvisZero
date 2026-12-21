@@ -3,6 +3,7 @@
 
 pub mod acp_server;
 pub mod agent;
+pub mod client;
 pub mod config;
 pub mod connectors;
 pub mod engine;
@@ -11,7 +12,6 @@ pub mod gate;
 pub mod gateway;
 pub mod harness;
 pub mod local;
-pub mod node;
 pub mod policy;
 pub mod providers;
 pub mod terminal;
@@ -29,9 +29,6 @@ Uso:
   jarvis-zero connectors Los conectores (list, add, login, logout, remove, search; --json)
   jarvis-zero gateway [token [--rotate]]
                          Servidor para la app del móvil (WebSocket y API compatible con OpenAI)
-  jarvis-zero node --server wss://… [--token-file f] [--name pc]
-                         Conecta este PC a un servidor (jarvis-hub) como nodo: ofrece sus
-                         herramientas y su modelo local al asistente del servidor
   jarvis-zero local      El modelo local bajo demanda (status, start, stop, ask; --json)
   jarvis-zero mcp        El puente de conectores (lo arrancan los programas; uso interno)
   jarvis-zero hook --gate <socket> [--format claude|agy]
@@ -103,7 +100,6 @@ pub fn cli(args: &[String]) -> i32 {
         Some("providers") => providers::command(&rest),
         Some("connectors") => connectors::command(&rest),
         Some("gateway") => gateway::command(&rest),
-        Some("node") => node::command(&rest),
         Some("local") => local::command(&rest),
         Some("mcp") => connectors::bridge::serve(),
         Some("-h" | "--help" | "help") | None => {

@@ -233,7 +233,9 @@ pub fn turn_error(error: &Value) -> String {
                 | "organizationSpendLimitExceeded"
         )
     );
-    if limit {
+    if error["codexErrorInfo"] == "unauthorized" {
+        format!("auth_required: {message}")
+    } else if limit {
         format!("usage_limit: {message}")
     } else {
         message.to_string()
@@ -266,6 +268,8 @@ mod tests {
             &json!({"message": "Has alcanzado tu límite", "codexErrorInfo": "usageLimitExceeded"}),
         );
         assert!(crate::fallback::is_limit(&e));
+        let e = super::turn_error(&json!({"message": "x", "codexErrorInfo": "unauthorized"}));
+        assert!(crate::fallback::is_auth(&e));
         assert_eq!(
             super::turn_error(
                 &json!({"message": "sin conexión", "codexErrorInfo": "internalServerError"})

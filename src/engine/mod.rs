@@ -57,6 +57,9 @@ pub trait Sink: Send + Sync {
     fn task_done(&self, _task: &str, _status: &Value) -> bool {
         false
     }
+    /// Un programa no ha podido responder porque le falta la sesión (o ha caducado). `engine` es el
+    /// proveedor («claude», «codex-api»…). Se avisa aunque otro modelo acabe respondiendo.
+    fn auth_required(&self, _engine: &str, _name: &str, _message: &str) {}
     /// Lo que ha devuelto un conector (resumido por el puente), para que el cliente lo muestre:
     /// `connector`, `title`, `tool`, `toolTitle`, `arguments`, `text` y, si lo hay, `data`.
     fn connector_result(&self, _result: &Value) {}

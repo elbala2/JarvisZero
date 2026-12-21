@@ -35,6 +35,8 @@ use std::time::Duration;
 
 /// Cuánto se espera al resultado de una herramienta del móvil (el usuario puede tener que confirmar).
 pub const DEVICE_TIMEOUT_SECONDS: u64 = 100;
+/// Espacio de nombres de las herramientas que ofrece el Jarvis de escritorio por su propia conexión.
+pub const DESKTOP_NS: &str = "pc";
 /// La versión del protocolo (la 2 añade nodos y el respaldo con el modelo local del dispositivo; se
 /// sigue aceptando la 1).
 pub const PROTOCOL: u64 = 2;
@@ -97,7 +99,7 @@ impl Server {
     }
 
     /// Como [`Self::system_prompt`], pero `desktop` = le habla el Jarvis del ordenador (`hello.client = "desktop"`):
-    /// no hay herramientas del móvil y lo del PC se hace por su nodo.
+    /// no hay herramientas del móvil y lo del PC lo hace él mismo (`pc__ask`).
     pub fn system_prompt_for(&self, device: &str, desktop: bool) -> String {
         self.system_prompt_for_client(device, if desktop { "desktop" } else { "mobile" })
     }
@@ -112,8 +114,8 @@ impl Server {
                 "El usuario te habla desde el Jarvis de su ordenador ({device}), a menudo por voz: responde en español de \
 España, breve y natural; tu respuesta se lee en voz alta y se ve en un chat con markdown. Lo que haya que hacer EN su \
 ordenador (abrir apps o webs, ventanas, archivos, volumen, música, capturas, notificaciones, presentaciones en la \
-pizarra…) encárgaselo entero a su equipo con la herramienta «<equipo>__ask» de los nodos conectados, que conoce ese \
-ordenador y sus costumbres. Si faltan datos imprescindibles, pregunta; no inventes."
+pizarra…) encárgaselo entero con la herramienta «pc__ask», que conoce ese ordenador y sus costumbres; si no tienes esa \
+herramienta, di claramente que ahora no puedes actuar en su ordenador. Si faltan datos imprescindibles, pregunta; no inventes."
             )
         } else {
             format!(

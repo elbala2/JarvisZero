@@ -401,6 +401,12 @@ impl Node {
                     asker.emit(Out::Notice(format!("{}: {text}", self.device)));
                 }
             }
+            "auth_required" => {
+                if let Some(asker) = self.asker(msg["call"].as_str().unwrap_or("")) {
+                    let f = |k: &str| msg[k].as_str().unwrap_or("").to_string();
+                    asker.auth_required(&f("provider"), &f("name"), &f("message"));
+                }
+            }
             "permission_request" => {
                 // Lo que el nodo quiere preguntar va a quien pidió la herramienta; sin él, «no».
                 let asker = self.asker(msg["call"].as_str().unwrap_or(""));
@@ -553,7 +559,7 @@ impl Nodes {
         names
             .into_iter()
             .flat_map(|n| {
-                crate::node::tools(&n)
+                tools(&n)
                     .into_iter()
                     .filter(|t| t["name"] == "status")
                     .map(move |mut t| {
@@ -589,6 +595,23 @@ impl Nodes {
             map.remove(&node.name);
         }
     }
+}
+
+/// Las herramientas que ofrece el nodo (forma MCP). `status` no llega nunca al nodo: la contesta el
+/// gateway, que es quien guarda las tareas.
+pub fn tools(name: &str) -> Vec<Value> {
+    vec![
+        json!({"name": "ask", "description": format!("Encarga una tarea al ordenador «{name}» del usuario: la hace el asistente de ese PC con sus programas, archivos, conectores y permisos (lo arriesgado se confirma con el usuario). También puede mirar su pantalla (capturas de ventanas o del escritorio), ver qué apps hay abiertas, abrirlas y señalar cosas al usuario: para cualquier cosa que haya que ver o hacer en ese PC, encárgasela aquí en vez de decir que no puedes. El encargo se confirma al instante con un id y la llamada espera como mucho ~90 s: si la tarea ha terminado devuelve {{estado: \"terminada\", resultado}}; si no, {{estado: \"en_curso\", tarea: <id>}} y la tarea SIGUE en marcha en el PC: no la vuelvas a encargar, recoge el resultado más tarde con {name}__status (o con ask y `tarea`). Para seguir la misma conversación del PC, pasa el `session` que devolvió la vez anterior."),
+            "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string", "description": "Qué tiene que hacer, con todo el contexto necesario"},
+                "session": {"type": "string", "description": "Sesión anterior para continuarla (opcional)"},
+                "tarea": {"type": "string", "description": "Id de una tarea ya encargada: no encarga nada nuevo, espera a esa y devuelve su estado (opcional)"},
+                "espera": {"type": "number", "description": "Segundos que espera como mucho antes de contestar «en_curso» (0–90; por defecto 90)"}}, "required": []}}),
+        json!({"name": "status", "description": format!("Consulta una tarea ya encargada al ordenador «{name}» sin volver a ejecutarla: devuelve su estado (en_curso, terminada, fallida o sin_conexion), la etapa en la que va y, si ha terminado, el resultado."),
+            "inputSchema": {"type": "object", "properties": {"tarea": {"type": "string", "description": "El id que devolvió ask"},
+                "espera": {"type": "number", "description": "Segundos que puede esperar a que termine (0–90; por defecto 0: contesta al momento)"}}, "required": ["tarea"]}}),
+        json!({"name": "notify", "description": format!("Muestra una notificación en la pantalla del ordenador «{name}»."),
+            "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string"}}, "required": ["text"]}}),
+    ]
 }
 
 /// Nombre de nodo válido: corto, minúsculas, cifras y guiones; ni `movil` ni el de un conector.

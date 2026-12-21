@@ -10,8 +10,6 @@ Se usa de dos formas:
   por stdio). Lo usa Jarvis y lo puede usar cualquier cliente ACP, como Zed.
 - **Desde la terminal** (`jarvis-zero run`).
 - **Desde el móvil** (`jarvis-zero gateway`: WebSocket y API compatible con OpenAI para JarvisMobile).
-- **Como nodo de un servidor** (`jarvis-zero node`: este PC se conecta saliente a JarvisAgents y le ofrece
-  sus herramientas y su modelo local).
 - **Como librería** (`jarvis_zero`, `src/lib.rs`): la usa [JarvisAgents](../JarvisAgents), el servidor
   multiusuario y multiagente, que lanza un motor de JarvisZero por cada usuario y agente.
 
@@ -266,7 +264,7 @@ Con `"protocol": 2` en `hello` (con 1, o sin `protocol`, todo sigue igual que ar
   de devolver el historial y que el cliente siga solo) porque así hay un único camino, el servidor conserva
   la conversación y el cliente no necesita lógica de turnos.
 - **`ready`** añade `nodes` (nombres de los nodos conectados) y `features: ["nodes","generate"]`.
-- **Nodos**: `hello` con `"role":"node"`, `"node":"pc"`, `tools` (forma MCP) y `local_model` opcional. El
+- **Nodos** (uso interno de JarvisAgents: un subagente se enlaza así con su orquestador): `hello` con `"role":"node"`, `"node":"pc"`, `tools` (forma MCP) y `local_model` opcional. El
   servidor contesta `ready` con `"role":"node"` y le manda `tool_call {id,name,args}`, `generate_request`,
   `cancel {id}` y `permission_reply {id,allow}`; el nodo contesta `tool_result {id,result}`,
   `generate_result`, y puede mandar `info {call,text}` y `permission_request {id,call,question,detail,tool}`
@@ -301,19 +299,18 @@ Con `"protocol": 2` en `hello` (con 1, o sin `protocol`, todo sigue igual que ar
     tenía el modelo u otro aviso: entonces no hay que volver a contarlo). Un gateway sin esto contesta
     `error` con ese id.
 
-### Este PC como nodo
+### Turnos del dispositivo, sesión caducada y herramientas del escritorio
 
-```sh
-jarvis-zero node login --server wss://jarvis.tudominio.es --user ana   # pide la contraseña; guarda el token
-jarvis-zero node pair --server wss://jarvis.tudominio.es --code ABCDE-FGHJK   # o con un código
-jarvis-zero node --name pc                                              # se queda conectado (y se reconecta)
-```
-
-Token en `~/.config/jarvis-zero/node-token` (0600) y servidor en `node-server`. Ofrece `ask` (le encarga una
-tarea al JarvisZero de este PC, con su lista de modelos, sus programas y su política de permisos; lo que haya
-que confirmar se pregunta a quien hizo la petición, p. ej. el móvil) y `notify` (notificación en pantalla), y
-su modelo local (`[local]`) para el respaldo. TLS con rustls y los certificados raíz de webpki (los mismos
-que usa ureq). Como servicio: `JarvisAgents/packaging/jarvis-node.service`.
+- **`record`** `{"type":"record","id":"m1","user":"…","assistant":"…","model":"gemini-nano"}`: un turno que el
+  dispositivo ha respondido entero con su propio modelo. Se apunta en la conversación sin ejecutar nada y se
+  contesta `{"type":"recorded","id":"m1","session":"…","duplicate":false}`. Es idempotente por `id`: el cliente
+  lo reenvía hasta recibir el acuse. El siguiente modelo del servidor lo ve en su resumen.
+- **`auth_required`** `{"type":"auth_required","id":"p1","provider":"claude","name":"Claude opus","message":"…"}`:
+  a un programa le falta la sesión o le ha caducado. Llega aunque después responda otro modelo. Si no
+  responde ninguno, el `error` final lleva además `"auth":[{provider,name,message}]`.
+- **Escritorio**: `hello.tools` de un cliente `desktop` se ofrecen como `pc__<herramienta>` y se piden por la
+  misma conexión con `tool_call`, como las del móvil. Solo valen para su propia conversación.
+- `ready.features` incluye `record` y `auth` si el gateway los tiene.
 
 ### API compatible con OpenAI
 
@@ -418,4 +415,5 @@ Jarvis lo usa si `[ia] jarvis_zero = true`: le manda su lista de modelos y sus i
 - Antigravity con móvil: el puente se registra en su configuración global; si a la vez corre un turno sin
   móvil ni conectores, ese turno lo quita.
 - Protocolo v2 y nodos: probados con pruebas de punta a punta (gateway real, nodo y móvil simulados por
-  WebSocket) y desde JarvisAgents; `jarvis-zero node` contra un servidor `wss://` de verdad, **sin probar**.
+  WebSocket) y desde JarvisAgents. El protocolo de nodos solo lo usa JarvisAgents por dentro, para enlazar
+  a un orquestador con sus subagentes: ya no hay `jarvis-zero node` para conectar equipos.

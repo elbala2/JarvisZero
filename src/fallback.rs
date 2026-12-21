@@ -171,6 +171,43 @@ pub fn is_limit(error: &str) -> bool {
     .any(|p| error.contains(p))
 }
 
+/// Si un error es de que falta iniciar sesión (o ha caducado, o la clave no vale) en ese programa: no se
+/// arregla esperando, lo tiene que reparar el usuario.
+pub fn is_auth(error: &str) -> bool {
+    let error = error.to_lowercase();
+    if is_limit(&error) {
+        return false;
+    }
+    [
+        "auth_required",
+        "authentication_failed",
+        "authentication_error",
+        "authentication required",
+        "authentication token",
+        "not logged in",
+        "not authenticated",
+        "please run /login",
+        "codex login",
+        "no active credentials",
+        "oauth token has expired",
+        "oauth token revoked",
+        "refresh token",
+        "token_expired",
+        "invalid api key",
+        "invalid x-api-key",
+        "invalid authentication credentials",
+        "missing bearer",
+        "401 unauthorized",
+        "status 401",
+        "unauthenticated",
+        "please sign in",
+        "please log in",
+        "falta la clave de api",
+    ]
+    .iter()
+    .any(|p| error.contains(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +253,13 @@ mod tests {
         ));
         assert!(is_limit("429 RESOURCE_EXHAUSTED"));
         assert!(!is_limit("connection refused"));
+    }
+
+    #[test]
+    fn distingue_la_falta_de_sesion() {
+        assert!(is_auth("authentication_failed: Not logged in · Please run /login"));
+        assert!(is_auth("Not logged in. Run `codex login` or set CODEX_API_KEY."));
+        assert!(is_auth("unexpected status 401 Unauthorized: Missing bearer or basic authentication"));
+        assert!(!is_auth("You've hit your limit · resets 7pm") && !is_auth("connection refused"));
     }
 }

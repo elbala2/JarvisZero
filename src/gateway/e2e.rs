@@ -323,7 +323,7 @@ fn las_herramientas_del_nodo_se_enrutan_solo_si_esta_conectado() {
     assert!(server.nodes.get("pc").is_none());
     let mut node = Phone::connect(addr);
     node.send(json!({"type": "hello", "token": TOKEN, "protocol": 2, "role": "node", "node": "pc", "device": "Escritorio",
-        "tools": crate::node::tools("pc")}));
+        "tools": super::nodes::tools("pc")}));
     let ready = node.json();
     assert_eq!(
         (ready["type"].as_str(), ready["role"].as_str()),
@@ -405,7 +405,7 @@ fn una_tarea_larga_del_pc_vuelve_en_curso_y_se_recoge_tras_reconectar() {
     use crate::engine::Sink;
     let (addr, server) = start_broken_gateway();
     let hello = json!({"type": "hello", "token": TOKEN, "protocol": 2, "role": "node", "node": "pc", "device": "Escritorio",
-        "tools": crate::node::tools("pc")});
+        "tools": super::nodes::tools("pc")});
     let mut node = Phone::connect(addr);
     node.send(hello.clone());
     assert_eq!(node.json()["type"], "ready");
@@ -623,7 +623,7 @@ fn no_hay_fallback_implicitamente_al_modelo_local_de_un_nodo() {
     let (addr, _) = start_broken_gateway();
     let mut node = Phone::connect(addr);
     node.send(json!({"type": "hello", "token": TOKEN, "protocol": 2, "role": "node", "node": "pc", "device": "Escritorio",
-        "tools": crate::node::tools("pc"), "local_model": {"name": "qwen2.5-3b"}}));
+        "tools": super::nodes::tools("pc"), "local_model": {"name": "qwen2.5-3b"}}));
     assert_eq!(node.json()["type"], "ready");
     let mut phone = Phone::connect(addr);
     phone.send(json!({"type": "hello", "token": TOKEN, "device": "Pixel", "protocol": 2}));
@@ -632,4 +632,40 @@ fn no_hay_fallback_implicitamente_al_modelo_local_de_un_nodo() {
     let rest = phone.until_end();
     assert_eq!(rest.last().unwrap()["type"], "error");
     assert!(!rest.iter().any(|m| m["type"] == "generate_request"));
+}
+
+#[test]
+fn lo_que_responde_un_dispositivo_solo_queda_en_la_conversacion() {
+    let addr = start_gateway();
+    let mut phone = Phone::connect(addr);
+    phone.send(json!({"type": "hello", "token": TOKEN, "device": "Pixel", "protocol": 2}));
+    let ready = phone.json();
+    assert!(ready["features"].as_array().unwrap().iter().any(|f| f == "record"));
+    let turn = json!({"type": "record", "id": "m1", "user": "¿capital de Francia?", "assistant": "París.", "model": "gemini-nano"});
+    phone.send(turn.clone());
+    let ack = phone.json();
+    assert_eq!((ack["type"].as_str(), ack["id"].as_str(), ack["duplicate"].as_bool()), (Some("recorded"), Some("m1"), Some(false)));
+    assert_eq!(ack["session"], ready["session"]);
+    // Un reenvío (el acuse se perdió) no lo apunta dos veces.
+    phone.send(turn);
+    assert_eq!(phone.json()["duplicate"], true);
+    phone.send(json!({"type": "record", "id": "m2", "user": "x"}));
+    assert_eq!(phone.json()["type"], "error");
+    let s = crate::agent::Session::load(ready["session"].as_str().unwrap()).unwrap();
+    assert_eq!(s.transcript, [("usuario".into(), "¿capital de Francia?".into()), ("asistente".to_string(), "París.".to_string())]);
+    assert_eq!(s.current.as_deref(), Some("dispositivo:gemini-nano"));
+}
+
+#[test]
+fn el_escritorio_hace_lo_suyo_por_su_propia_conexion() {
+    let (addr, server) = start_broken_gateway();
+    let mut pc = Phone::connect(addr);
+    pc.send(json!({"type": "hello", "token": TOKEN, "protocol": 2, "client": "desktop", "device": "Escritorio",
+        "tools": [{"name": "ask", "description": "Hace algo en este ordenador", "inputSchema": {"type": "object"}}]}));
+    assert_eq!(pc.json()["tools"], json!(["ask"]));
+    assert!(server.nodes.names().is_empty(), "no es un nodo: solo sirve a su conversación");
+    // Un escritorio que no ofrece nada (o un orquestador) no tiene herramientas.
+    let mut other = Phone::connect(addr);
+    other.send(json!({"type": "hello", "token": TOKEN, "protocol": 2, "client": "desktop"}));
+    assert_eq!(other.json()["tools"], json!([]));
 }

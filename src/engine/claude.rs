@@ -83,6 +83,14 @@ pub fn parse(ev: &Value) -> Vec<Out> {
                 .unwrap_or("");
             out.push(Out::Error(format!("rate_limit: {t}")));
         }
+        // Sin sesión iniciada, Claude lo cuenta como si fuera un mensaje suyo: es un fallo, no una respuesta.
+        Some("assistant") if matches!(ev["error"].as_str(), Some("authentication_failed" | "oauth_org_not_allowed")) => {
+            let t = ev
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            out.push(Out::Error(format!("auth_required: {t}")));
+        }
         Some("assistant") => {
             for block in ev
                 .pointer("/message/content")
@@ -123,6 +131,15 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sin_sesion_es_un_fallo_y_no_una_respuesta() {
+        // Tal como lo escribe Claude Code 2.1.353 sin sesión iniciada.
+        let ev = json!({"type": "assistant", "error": "authentication_failed", "message": {"model": "<synthetic>",
+            "content": [{"type": "text", "text": "Not logged in · Please run /login"}]}});
+        let out = parse(&ev);
+        assert!(matches!(&out[0], Out::Error(e) if crate::fallback::is_auth(e)), "{out:?}");
+    }
 
     #[test]
     fn lee_texto_herramientas_y_limites() {

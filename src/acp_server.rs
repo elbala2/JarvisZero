@@ -110,6 +110,12 @@ impl Sink for AcpSink {
             "params":{"sessionId":self.session_id,"result":result}}));
     }
 
+    /// Extensión de ACP: la sesión de un programa ha caducado o falta (para poder repararla).
+    fn auth_required(&self, engine: &str, name: &str, message: &str) {
+        self.wire.send(json!({"jsonrpc":"2.0","method":"_jarvis_zero/auth_required",
+            "params":{"sessionId":self.session_id,"provider":engine,"name":name,"message":message}}));
+    }
+
     fn emit(&self, out: Out) {
         match out {
             Out::Text(t) => self.chunk(&t, json!({"message":true})),
