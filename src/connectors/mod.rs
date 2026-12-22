@@ -14,6 +14,7 @@ pub mod bridge;
 pub mod http;
 pub mod oauth;
 pub mod present;
+pub mod shared;
 
 use serde_json::{Value, json};
 use std::io::Write;

@@ -152,6 +152,19 @@ impl Bridge {
             if !device_tool {
                 return error_result(&format!("el móvil no tiene la herramienta «{tool}»"));
             }
+            // Compartir un archivo: se copia aquí al almacén del usuario y al móvil solo le llega la ficha.
+            let shared;
+            let arguments = if connector == DEVICE && tool == SHARE_TOOL {
+                match share_for_device(arguments) {
+                    Ok(info) => {
+                        shared = info;
+                        &shared
+                    }
+                    Err(e) => return error_result(&e),
+                }
+            } else {
+                arguments
+            };
             // A la puerta: el nombre tal cual para el móvil y «nodo__herramienta» para un nodo.
             let result = (self.device_call)(
                 if connector == DEVICE { tool } else { full },
@@ -249,6 +262,25 @@ impl Bridge {
         }
         text
     }
+}
+
+/// Herramienta del móvil para mandarle un archivo (la declara la app; el puente lo copia antes).
+pub const SHARE_TOOL: &str = "file_share";
+
+/// Copia el archivo de `path` al almacén del usuario y devuelve la ficha que se manda al móvil.
+fn share_for_device(arguments: &Value) -> Result<Value, String> {
+    let dir = super::shared::dir_from_env().ok_or_else(|| {
+        "compartir archivos solo funciona con el servidor JarvisAgents".to_string()
+    })?;
+    let raw = arguments["path"].as_str().map(str::trim).filter(|p| !p.is_empty())
+        .ok_or_else(|| "falta «path»: la ruta del archivo que quieres mandar".to_string())?;
+    let path = std::path::Path::new(raw);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(path)
+    };
+    super::shared::share(&dir, &path, arguments["name"].as_str(), super::shared::now())
 }
 
 /// El espacio de nombres de una herramienta de dispositivo (`movil` o el del nodo).
