@@ -7,7 +7,8 @@ use std::io::{self, Read, Write};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Tamaño máximo de un mensaje (los del protocolo son pequeños).
-pub const MAX_MESSAGE: usize = 1 << 20;
+/// Cabe un turno con unas cuantas fotos (en base64) adjuntas.
+pub const MAX_MESSAGE: usize = 8 << 20;
 
 /// La respuesta a `Sec-WebSocket-Key`.
 pub fn accept_key(key: &str) -> String {

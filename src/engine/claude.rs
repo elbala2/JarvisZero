@@ -33,7 +33,8 @@ pub fn args(turn: &Turn, hook_command: &str, bridge: Option<&(String, Value)>) -
             "--strict-mcp-config".into(),
         ]);
     }
-    let settings = json!({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+    // Sin la memoria propia de Claude: la memoria es el cerebro del agente (su contexto en git).
+    let settings = json!({"autoMemoryEnabled": false, "hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
         {"type": "command", "command": hook_command, "timeout": crate::gate::hook_timeout()}]}]}});
     args.extend(["--settings".into(), settings.to_string()]);
     if let Some((exe, env)) = bridge {

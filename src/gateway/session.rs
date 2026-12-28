@@ -765,6 +765,11 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                 "ping" => conn.send(json!({"type": "pong"})),
                 "prompt" => {
                     let text = msg["text"].as_str().unwrap_or("").trim().to_string();
+                    // Las fotos se guardan en la carpeta de trabajo y el modelo las abre con Read.
+                    let photos = save_photos(&session.lock().unwrap().cwd, &msg["images"]);
+                    let agent_text = if photos.is_empty() { text.clone() } else {
+                        format!("{text}\n\n[Fotos adjuntas por el usuario; ábrelas con la herramienta Read para verlas: {}]", photos.join(", "))
+                    };
                     if text.is_empty() {
                         conn.send(json!({"type": "error", "id": id, "message": "la orden está vacía"}));
                         continue;
@@ -799,7 +804,7 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                         let ws_sink = Arc::new(WsSink { conn: conn.clone(), prompt: prompt_id.clone(), first: AtomicBool::new(true), auth: Mutex::default(), task: false });
                         let sink: Arc<dyn Sink> = ws_sink.clone();
                         let mut session = session.lock().unwrap();
-                        let result = server.agent.prompt(&mut session, &text, sink.clone(), &conn.pid, &conn.cancelled);
+                        let result = server.agent.prompt(&mut session, &agent_text, sink.clone(), &conn.pid, &conn.cancelled);
                         // Si no ha podido ningún modelo del servidor: el modelo local del que pide o el de un nodo.
                         let fallback = match &result {
                             Err(e) if !conn.stopped() => device_fallback(&conn, &mut session, &prompt_id, sink.as_ref(), e),
@@ -1163,4 +1168,40 @@ mod tests {
         assert_eq!(wait_seconds(&json!({"espera": 9999}), Duration::ZERO), super::super::nodes::ASK_WAIT);
         assert_eq!(wait_seconds(&json!({"espera": -1}), super::super::nodes::ASK_WAIT), super::super::nodes::ASK_WAIT);
     }
+}
+
+/// Guarda las fotos de un turno (`[{name, mime, data}]`, `data` en base64) en `<cwd>/.jarvis-fotos`
+/// y devuelve sus rutas. Las de más de un día se borran al guardar otras.
+fn save_photos(cwd: &std::path::Path, images: &Value) -> Vec<String> {
+    use base64::Engine;
+    let Some(list) = images.as_array().filter(|l| !l.is_empty()) else { return Vec::new() };
+    let dir = cwd.join(".jarvis-fotos");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut paths = Vec::new();
+    for (i, img) in list.iter().take(8).enumerate() {
+        let Some(bytes) = img["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) else { continue };
+        let ext = match img["mime"].as_str().unwrap_or("") {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "jpg",
+        };
+        let path = dir.join(format!("{stamp}-{i}.{ext}"));
+        if std::fs::write(&path, bytes).is_ok() {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    paths
 }
