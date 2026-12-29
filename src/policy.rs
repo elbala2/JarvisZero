@@ -58,6 +58,9 @@ const RISKY: &[&str] = &[
     r"\bhyprctl\b\s+dispatch\s+'?hl\.dsp\.exit",
     r"\bgsettings\b\s+set",
     r"\bkwriteconfig",
+    // Ratón y teclado por libre: para eso está jarvis-control, que mira qué se pulsa y pregunta.
+    r"\b(ydotoold?|dotoolc?|dotoold|wtype|wlrctl|xdotool)\b",
+    r"hl\.dsp\.(send_shortcut|send_key_state|cursor)",
 ];
 
 /// Lo «brusco»: aunque haya una aprobación reciente, esto siempre se vuelve a preguntar.
@@ -91,6 +94,8 @@ const ABRUPT: &[&str] = &[
     r"\bwget\b.*\|\s*(ba|z)?sh",
     r"\bhyprctl\b\s+dispatch\s+'?hl\.dsp\.exit",
     r"\bnmcli\b",
+    r"\b(ydotoold?|dotoolc?|dotoold|wtype|wlrctl|xdotool)\b",
+    r"hl\.dsp\.(send_shortcut|send_key_state|cursor)",
 ];
 
 /// Trozos de orden que indican que se toca el filtro o la configuración de algún programa.
