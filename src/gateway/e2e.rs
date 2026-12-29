@@ -521,6 +521,20 @@ fn una_tarea_larga_del_pc_vuelve_en_curso_y_se_recoge_tras_reconectar() {
     assert_eq!(c["resultado"]["text"], "hecho tarde");
     assert_eq!(server.nodes.task_for_client("t-no")["error"], "tarea_desconocida");
 
+    // El cliente para una que sigue: se le dice al nodo y su final no se anuncia.
+    let pc = server.nodes.get("pc").unwrap();
+    let a: Arc<dyn Sink> = asker.clone();
+    pc.start_task(&json!({"prompt": "otra larga"}), a, Duration::ZERO, &|| false, &|| false);
+    let stopped = node.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(server.nodes.cancel_for_client(&stopped)["estado"], "en_curso");
+    let m = node.json();
+    assert_eq!((m["type"].as_str(), m["id"].as_str()), (Some("cancel"), Some(stopped.as_str())), "{m}");
+    node.send(json!({"type": "tool_result", "id": stopped, "result": {"error": "cancelado", "detail": "se ha cancelado"}}));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.nodes.task_for_client(&stopped)["estado"], "fallida");
+    assert!(!asker.0.lock().unwrap().iter().any(|s| s.starts_with(&format!("fin {stopped}"))));
+    assert_eq!(server.nodes.cancel_for_client("t-no")["error"], "tarea_desconocida");
+
     // 7. Sin «prompt» no se encarga nada.
     let pc = server.nodes.get("pc").unwrap();
     let a: Arc<dyn Sink> = asker.clone();

@@ -298,6 +298,8 @@ Con `"protocol": 2` en `hello` (con 1, o sin `protocol`, todo sigue igual que ar
     `{"type":"task","id":"ts1",…}` con el estado y, si ha terminado, el resultado y `entregada` (si ya lo
     tenía el modelo u otro aviso: entonces no hay que volver a contarlo). Un gateway sin esto contesta
     `error` con ese id.
+  - y la para con `{"type":"task_cancel","id":"tc1","tarea":"t…"}`: se corta en su nodo, su final no se
+    anuncia y contesta igual que `task_status`.
 
 ### Turnos del dispositivo, sesión caducada y herramientas del escritorio
 

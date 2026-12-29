@@ -838,6 +838,13 @@ pub fn run<R: Read>(stream: TcpStream, reader: R, server: &Server) {
                     v["id"] = id.clone();
                     conn.send(v);
                 }
+                // El cliente para una tarea encargada que seguía después de su turno.
+                "task_cancel" => {
+                    let mut v = conn.nodes.cancel_for_client(msg["tarea"].as_str().unwrap_or(""));
+                    v["type"] = "task".into();
+                    v["id"] = id.clone();
+                    conn.send(v);
+                }
                 // Un turno que ha respondido el dispositivo solo: se apunta en la conversación sin
                 // ejecutar nada. Espera su vez en otro hilo para no parar la lectura.
                 "record" => {

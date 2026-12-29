@@ -151,8 +151,9 @@ impl Tasks {
             task.finished = Some(Instant::now());
             let asker = task.asker.take();
             self.changed.notify_all();
-            // Si ninguna llamada del modelo lo está esperando, se avisa a quien lo encargó (su cliente).
-            (task.waiters == 0).then_some(asker).flatten()
+            // Si ninguna llamada del modelo lo está esperando, se avisa a quien lo encargó (su cliente),
+            // salvo que la haya parado él.
+            (task.waiters == 0 && !task.delivered).then_some(asker).flatten()
         };
         if let Some(asker) = push {
             let status = self.status(id, &|_| true);
@@ -490,6 +491,23 @@ impl Nodes {
     /// `entregada` (¿ya tenía el resultado el modelo?) cuando ha terminado.
     pub fn task_for_client(&self, id: &str) -> Value {
         self.tasks.take(id.trim(), &|node| self.get(node).is_some())
+    }
+
+    /// El cliente para una tarea suya que seguía en marcha (`task_cancel`): se le dice a su nodo y su final
+    /// ya no se anuncia. Devuelve su estado.
+    pub fn cancel_for_client(&self, id: &str) -> Value {
+        let id = id.trim();
+        let node = {
+            let mut map = self.tasks.map.lock().unwrap();
+            map.get_mut(id).filter(|t| matches!(t.state, TaskState::Running)).map(|t| {
+                t.delivered = true;
+                t.node.clone()
+            })
+        };
+        if let Some(node) = node.and_then(|n| self.get(&n)) {
+            node.send(json!({"type": "cancel", "id": id}));
+        }
+        self.task_for_client(id)
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Node>> {

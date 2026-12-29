@@ -152,9 +152,9 @@ impl Bridge {
             if !device_tool {
                 return error_result(&format!("el móvil no tiene la herramienta «{tool}»"));
             }
-            // Compartir un archivo: se copia aquí al almacén del usuario y al móvil solo le llega la ficha.
+            // Compartir un archivo: se copia aquí al almacén del usuario y al móvil (o al escritorio) solo le llega la ficha.
             let shared;
-            let arguments = if connector == DEVICE && tool == SHARE_TOOL {
+            let arguments = if (connector == DEVICE || connector == crate::gateway::DESKTOP_NS) && tool == SHARE_TOOL {
                 match share_for_device(arguments) {
                     Ok(info) => {
                         shared = info;
@@ -264,7 +264,7 @@ impl Bridge {
     }
 }
 
-/// Herramienta del móvil para mandarle un archivo (la declara la app; el puente lo copia antes).
+/// Herramienta del móvil o del escritorio para mandarle un archivo (la declara la app; el puente lo copia antes).
 pub const SHARE_TOOL: &str = "file_share";
 
 /// Copia el archivo de `path` al almacén del usuario y devuelve la ficha que se manda al móvil.
